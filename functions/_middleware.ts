@@ -48,7 +48,7 @@ async function authMiddleware(context: any) {
 
   const cookieHeader = request.headers.get("Cookie") || "";
   const cookies: Record<string, string> = {};
-  cookieHeader.split(";").forEach((part) => {
+  cookieHeader.split(";").forEach((part: string) => {
     const separatorIndex = part.indexOf("=");
     if (separatorIndex === -1) {
       return;

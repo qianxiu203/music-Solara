@@ -901,6 +901,20 @@ const API = {
         return `${API.baseUrl}?${params.toString()}`;
     },
 
+    // LX 源播放链接（服务端优先走落雪源，失败自动降级 GD）
+    // 与 getSongUrl 同一 endpoint；附带歌曲元数据便于服务端记录与排查
+    getSongUrlViaLx: (song, quality = "320") => {
+        const params = new URLSearchParams({
+            types: "url",
+            id: song.url_id || song.id,
+            source: song.source || "netease",
+            name: song.name || "",
+            artist: Array.isArray(song.artist) ? song.artist.join("/") : (song.artist || ""),
+            br: quality,
+        });
+        return `${API.baseUrl}?${params.toString()}`;
+    },
+
     getLyric: (song) => {
         const params = new URLSearchParams({
             types: "lyric",
@@ -5288,7 +5302,7 @@ async function playSong(song, options = {}) {
         updateCurrentSongInfo(song, { loadArtwork: false });
 
         const quality = state.playbackQuality || '320';
-        const audioUrl = API.getSongUrl(song, quality);
+        const audioUrl = API.getSongUrlViaLx(song, quality);
         debugLog(`获取音频URL: ${audioUrl}`);
 
         const audioData = await API.fetchJson(audioUrl);
@@ -6015,7 +6029,7 @@ async function downloadSong(song, quality = "320") {
     try {
         showNotification("正在准备下载...");
 
-        const audioUrl = API.getSongUrl(song, quality);
+        const audioUrl = API.getSongUrlViaLx(song, quality);
         const audioData = await API.fetchJson(audioUrl);
 
         if (audioData && audioData.url) {

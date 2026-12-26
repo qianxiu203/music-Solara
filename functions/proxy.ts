@@ -1,3 +1,17 @@
+import {
+  fetchLxUrl,
+  isLxEnabled,
+  DEFAULT_LX_SOURCE,
+} from "./lib/lx-source-wrapper";
+import { mapGdToLxMusicInfo, mapQualityToLx } from "./lib/song-id-mapper";
+import {
+  neteaseLyric,
+  neteasePic,
+  neteasePlaylist,
+  neteaseSearch,
+  neteaseSongUrl,
+} from "./lib/search-fallback";
+
 const API_BASE_URL = "https://music-api.gdstudio.xyz/api.php";
 
 const AUDIO_HOST_RULES: Array<{ pattern: RegExp; referer: string }> = [
@@ -89,6 +103,16 @@ function buildResponseHeaders(upstreamHeaders: Headers, types: string, source?: 
   return headers;
 }
 
+function buildJsonResponse(data: unknown, types: string, source?: string, extraHeaders: Record<string, string> = {}): Response {
+  const headers = new Headers({
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": pickCacheControl(types, source),
+    "Access-Control-Allow-Origin": "*",
+    ...extraHeaders,
+  });
+  return new Response(JSON.stringify(data), { status: 200, headers });
+}
+
 function buildUpstreamHeaders(request: Request, extra: Record<string, string> = {}): Headers {
   const headers = new Headers();
   const userAgent = request.headers.get("User-Agent");
@@ -121,11 +145,153 @@ function forwardSearchParams(source: URLSearchParams, target: URL, dropKeys: str
   });
 }
 
-async function proxyApiRequest(url: URL, request: Request): Promise<Response> {
+function logDebug(...args: unknown[]): void {
+  console.log(...args);
+}
+
+// ============ LX 源（落雪）播放链接接管（PLAN.md 3.2.1 / 2.4） ============
+
+async function proxyUrlViaLxSource(url: URL, env: unknown): Promise<Response | null> {
+  const id = url.searchParams.get("id") || "";
+  const gdSource = (url.searchParams.get("source") || "netease").trim();
+  const br = url.searchParams.get("br") || "320";
+
+  if (!id) {
+    return null;
+  }
+
+  // GD 结果 → LX musicInfo（joox/bilibili/未知源返回 null，直接降级 GD）
+  const musicInfo = mapGdToLxMusicInfo({ id, name: "", artist: "", source: gdSource });
+  if (!musicInfo) {
+    logDebug(`[LX] 跳过：平台 ${gdSource} 无对应 LX 源，降级 GD`);
+    return null;
+  }
+  const lxQuality = mapQualityToLx(br);
+
+  logDebug(`[LX] 尝试获取播放链接 (platform=${musicInfo.platform}, quality=${lxQuality}, id=${id})`);
+
+  const liveUrl = await fetchLxUrl({
+    sourceKey: DEFAULT_LX_SOURCE,
+    platform: musicInfo.platform,
+    musicInfo,
+    quality: lxQuality,
+    env,
+    fetchImpl: fetch.bind(globalThis),
+    log: logDebug,
+  });
+
+  if (!liveUrl) {
+    logDebug("[LX] 源未取得可用链接，降级 GD");
+    return null;
+  }
+
+  logDebug(`[LX] 成功获取播放链接: ${liveUrl.slice(0, 140)}`);
+  // LX 链接缓存 30 分钟（PLAN.md 3.2.1：比 GD 的 10 分钟更长）
+  return buildJsonResponse(
+    { url: liveUrl },
+    "url",
+    gdSource,
+    { "X-Source": "lx", "Cache-Control": "public, max-age=1800, s-maxage=1800" }
+  );
+}
+
+// ============ 搜索源替代（PLAN.md 2.3 方案 A：GD 不可用时走网易 API） ============
+
+async function proxySearchViaNetease(
+  url: URL
+): Promise<Response | null> {
+  const keyword = url.searchParams.get("name") || "";
+  const count = Number(url.searchParams.get("count")) || 20;
+  const page = Number(url.searchParams.get("pages")) || 1;
+
+  const results = await neteaseSearch(keyword, count, page, fetch.bind(globalThis));
+  if (!results) {
+    return null;
+  }
+  logDebug(`[搜索替代] GD 不可用，网易搜索 "${keyword}" 返回 ${results.length} 条`);
+  return buildJsonResponse(results, "search", "netease");
+}
+
+async function proxyLyricViaNetease(url: URL): Promise<Response | null> {
+  const id = url.searchParams.get("id") || "";
+  const data = await neteaseLyric(id, fetch.bind(globalThis));
+  if (!data) {
+    return null;
+  }
+  return buildJsonResponse({ lyric: data.lyric }, "lyric", "netease");
+}
+
+async function proxyPicViaNetease(url: URL): Promise<Response | null> {
+  const id = url.searchParams.get("id") || "";
+  const data = await neteasePic(id, fetch.bind(globalThis));
+  if (!data) {
+    return null;
+  }
+  return buildJsonResponse(data, "pic", "netease");
+}
+
+async function proxyUrlViaNetease(url: URL): Promise<Response | null> {
+  const id = url.searchParams.get("id") || "";
+  const data = await neteaseSongUrl(id, fetch.bind(globalThis));
+  if (!data) {
+    return null;
+  }
+  return buildJsonResponse(data, "url", "netease");
+}
+
+async function proxyPlaylistViaNetease(url: URL): Promise<Response | null> {
+  const playlistId = url.searchParams.get("id") || "";
+  const data = await neteasePlaylist(playlistId, fetch.bind(globalThis));
+  if (!data) {
+    return null;
+  }
+  return buildJsonResponse(data, "playlist", "netease");
+}
+
+/** GD 上游不可用（网络失败/521/5xx）时按类型走网易替代 */
+async function proxyApiViaNeteaseFallback(
+  types: string,
+  url: URL
+): Promise<Response> {
+  const fallbacks: Array<[string, (u: URL) => Promise<Response | null>]> = [
+    ["search", proxySearchViaNetease],
+    ["lyric", proxyLyricViaNetease],
+    ["pic", proxyPicViaNetease],
+    ["url", proxyUrlViaNetease],
+    ["playlist", proxyPlaylistViaNetease],
+  ];
+
+  for (const [fallbackType, handler] of fallbacks) {
+    if (types !== fallbackType) {
+      continue;
+    }
+    const response = await handler(url);
+    if (response) {
+      return response;
+    }
+  }
+
+  return jsonError(502, "upstream_unavailable");
+}
+
+async function proxyApiRequest(url: URL, request: Request, env: unknown): Promise<Response> {
   const types = url.searchParams.get("types");
   if (!types) {
     return jsonError(400, "missing_types");
   }
+
+  // === 新增：types=url 时优先尝试 LX 源（失败/未启用时无缝降级 GD） ===
+  if (types === "url" && isLxEnabled(env)) {
+    try {
+      const lxResponse = await proxyUrlViaLxSource(url, env);
+      if (lxResponse) {
+        return lxResponse;
+      }
+    } catch (error) {
+      logDebug("[Proxy] LX 源异常，降级 GD:", error);
+    }
+  }
+  // === LX 逻辑结束 ===
 
   const apiUrl = new URL(API_BASE_URL);
   forwardSearchParams(url.searchParams, apiUrl, ["target"]);
@@ -135,7 +301,8 @@ async function proxyApiRequest(url: URL, request: Request): Promise<Response> {
   }).catch(() => null);
 
   if (!upstream) {
-    return jsonError(502, "upstream_unavailable");
+    // GD 网络层不可达 → 搜索/歌词/封面/榜单/URL 走网易替代
+    return proxyApiViaNeteaseFallback(types, url);
   }
 
   const source = apiUrl.searchParams.get("source") || "";
@@ -154,7 +321,11 @@ async function proxyApiRequest(url: URL, request: Request): Promise<Response> {
   }
 
   if (upstream.status >= 500) {
-    headers.set("Cache-Control", "no-store");
+    // GD 521/5xx → 同样走网易替代；替代也失败时保持原有 502 行为
+    const fallbackResponse = await proxyApiViaNeteaseFallback(types, url);
+    if (fallbackResponse.status === 200) {
+      return fallbackResponse;
+    }
     return new Response(JSON.stringify({ error: "upstream_unavailable" }), {
       status: 502,
       headers,
@@ -241,8 +412,8 @@ async function proxyAudioRequest(targetUrl: string, request: Request): Promise<R
   });
 }
 
-export async function onRequest(context: { request: Request }): Promise<Response> {
-  const { request } = context;
+export async function onRequest(context: { request: Request; env?: unknown }): Promise<Response> {
+  const { request, env } = context;
 
   if (request.method === "OPTIONS") {
     return handleOptions();
@@ -259,7 +430,7 @@ export async function onRequest(context: { request: Request }): Promise<Response
     if (target) {
       return await proxyAudioRequest(target, request);
     }
-    return await proxyApiRequest(url, request);
+    return await proxyApiRequest(url, request, env);
   } catch {
     return jsonError(500, "internal_error");
   }

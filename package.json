@@ -1,0 +1,17 @@
+{
+  "name": "music-solara",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Solara 音乐播放器（Cloudflare Pages，functions 即后端）",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "embed:lx-source": "node scripts/embed-lx-source.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20241224.0",
+    "@types/node": "^26.6.12",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

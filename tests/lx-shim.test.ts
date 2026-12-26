@@ -1,0 +1,176 @@
+import { describe, expect, it, vi } from "vitest";
+import { LxShim, createLxShim, md5Hex, EVENT_NAMES } from "../functions/lib/lx-shim";
+import { createHash } from "node:crypto";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+describe("LxShim 基础协议", () => {
+  it("on('request') 注册处理器，handleMusicUrlRequest 以 LX 协议调用", async () => {
+    const shim = createLxShim(async () => jsonResponse({}));
+    const calls: Array<{ action: string; source: string; info: Record<string, unknown> }> = [];
+    shim.on(EVENT_NAMES.request, async (data: { action: string; source: string; info: Record<string, unknown> }) => {
+      calls.push(data);
+      return { url: "http://example.test/song.mp3" };
+    });
+
+    const result = await shim.handleMusicUrlRequest("wy", { songmid: "186016" }, "320k");
+    expect(result.url).toBe("http://example.test/song.mp3");
+    expect(calls).toEqual([
+      { action: "musicUrl", source: "wy", info: { musicInfo: { songmid: "186016" }, type: "320k" } },
+    ]);
+  });
+
+  it("handler 返回纯 URL 字符串（LX 协议实测形状）→ 归一为 { url }", async () => {
+    const shim = createLxShim(async () => jsonResponse({}));
+    shim.on(EVENT_NAMES.request, async () => "http://example.test/song.mp3");
+    const result = await shim.handleMusicUrlRequest("wy", { songmid: "186016" }, "320k");
+    expect(result).toEqual({ url: "http://example.test/song.mp3" });
+  });
+
+  it("send('inited') 记录初始化信息", () => {
+    const shim = createLxShim(async () => jsonResponse({}));
+    shim.send(EVENT_NAMES.inited, { status: true, sources: { wy: { qualitys: ["128k"] } } });
+    expect(shim.initedPayload?.status).toBe(true);
+    expect(Object.keys(shim.initedPayload?.sources || {})).toEqual(["wy"]);
+  });
+
+  it("未注册 handler 时 handleMusicUrlRequest 抛错", async () => {
+    const shim = createLxShim(async () => jsonResponse({}));
+    await expect(shim.handleMusicUrlRequest("wy", {}, "320k")).rejects.toThrow("未初始化");
+  });
+});
+
+describe("lx.request 契约", () => {
+  it("回调形态：callback(error=null, {statusCode, body})", async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse({ code: 200, url: "http://a.test/x.mp3" }));
+    const shim = createLxShim(fetchImpl as unknown as typeof fetch);
+
+    await new Promise<void>((resolve) => {
+      shim.request("http://api.test/url", { method: "GET", timeout: 1000 }, (error, response) => {
+        expect(error).toBeNull();
+        expect(response?.statusCode).toBe(200);
+        expect(typeof response?.body).toBe("string");
+        expect(JSON.parse(String(response?.body))).toEqual({ code: 200, url: "http://a.test/x.mp3" });
+        resolve();
+      });
+    });
+
+    expect(fetchImpl).toHaveBeenCalledWith(
+      "http://api.test/url",
+      expect.objectContaining({ method: "GET" })
+    );
+  });
+
+  it("网络错误：callback(error, undefined)", async () => {
+    const shim = createLxShim(async () => {
+      throw new Error("boom");
+    });
+    await new Promise<void>((resolve) => {
+      shim.request("http://api.test/x", {}, (error, response) => {
+        expect(error).toBeInstanceOf(Error);
+        expect(error?.message).toBe("boom");
+        expect(response).toBeUndefined();
+        resolve();
+      });
+    });
+  });
+
+  it("POST body 透传", async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse({ ok: 1 }));
+    const shim = createLxShim(fetchImpl as unknown as typeof fetch);
+    await new Promise<void>((resolve) => {
+      shim.request(
+        "http://api.test/post",
+        { method: "POST", body: "a=1&b=2", headers: { "X-Test": "1" } },
+        () => resolve()
+      );
+    });
+    expect(fetchImpl).toHaveBeenCalledWith(
+      "http://api.test/post",
+      expect.objectContaining({ method: "POST", body: "a=1&b=2" })
+    );
+  });
+
+  it("单请求超时被钳制到 maxRequestTimeoutMs", async () => {
+    const fetchImpl = vi.fn(
+      (_url, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+        })
+    );
+    const shim = createLxShim(fetchImpl as unknown as typeof fetch, { maxRequestTimeoutMs: 50 });
+    const start = Date.now();
+    await new Promise<void>((resolve) => {
+      shim.request("http://slow.test/x", { timeout: 5000 }, (error) => {
+        expect(error).toBeInstanceOf(Error);
+        expect(Date.now() - start).toBeLessThan(400);
+        resolve();
+      });
+    });
+  });
+
+  it("总预算耗尽后 fail-fast：后续 request 立即报错且不发网络请求", async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse({}));
+    const shim = createLxShim(fetchImpl as unknown as typeof fetch);
+
+    // handler 挂起期间预算保持生效（finally 清零只发生在 handler 结束后）
+    let releaseHandler: (() => void) | null = null;
+    const gate = new Promise<void>((resolve) => {
+      releaseHandler = resolve;
+    });
+    const handler = vi.fn(async () => {
+      await gate;
+      // 源脚本（yinyueyuan v1.0.5）返回纯 URL 字符串
+      return "http://late.test/x.mp3";
+    });
+    shim.on(EVENT_NAMES.request, handler);
+
+    const handlePromise = shim.handleMusicUrlRequest("wy", {}, "320k", { budgetMs: 15 });
+    // 等总预算耗尽，此时 handler 仍挂起、预算未清零
+    await new Promise((r) => setTimeout(r, 40));
+    await new Promise<void>((resolve) => {
+      shim.request("http://api.test/late", {}, (error) => {
+        expect(error?.message).toContain("预算");
+        resolve();
+      });
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+
+    // handler 结束后预算清零：结果归一为 { url }，且后续 request 不再 fail-fast
+    releaseHandler!();
+    await expect(handlePromise).resolves.toEqual({ url: "http://late.test/x.mp3" });
+    await new Promise<void>((resolve) => {
+      shim.request("http://api.test/after", {}, (error) => {
+        expect(error).toBeNull();
+        resolve();
+      });
+    });
+  });
+});
+
+describe("md5 纯 JS 实现", () => {
+  it.each([
+    "",
+    "test",
+    "186016",
+    "你好世界",
+    "6C1F-53W0-GRKI-EVFG" + "186016" + "salt",
+  ])("md5(%j) 与 node:crypto 一致", (input) => {
+    expect(md5Hex(input)).toBe(createHash("md5").update(input).digest("hex"));
+  });
+});
+
+describe("LxShim.utils", () => {
+  it("utils.crypto.md5 暴露给沙箱 api", () => {
+    const shim = new LxShim(async () => jsonResponse({}));
+    const api = shim.api as unknown as {
+      utils: { crypto: { md5: (v: string) => string } };
+    };
+    expect(api.utils.crypto.md5("test")).toBe(createHash("md5").update("test").digest("hex"));
+  });
+});
