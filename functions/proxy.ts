@@ -1,6 +1,7 @@
 import {
   fetchLxUrl,
   isLxEnabled,
+  verifyUrlLiveDetailed,
   DEFAULT_LX_SOURCE,
 } from "./lib/lx-source-wrapper";
 import { mapGdToLxMusicInfo, mapQualityToLx } from "./lib/song-id-mapper";
@@ -294,12 +295,26 @@ async function proxyPicViaKuwo(url: URL): Promise<Response | null> {
   return null;
 }
 
-async function proxyUrlViaNetease(url: URL): Promise<Response | null> {
+async function proxyUrlViaNetease(
+  url: URL,
+  diagLines?: string[]
+): Promise<Response | null> {
   const id = url.searchParams.get("id") || "";
+  const diag = createDiagCollector(diagLines ?? [], logDebug);
   const data = await neteaseSongUrl(id, fetch.bind(globalThis));
   if (!data) {
     return null;
   }
+  // FIX2-PLAN P1：outer 拼接链对付费/下架歌曲是 HTML 假活（Range 拉回 HTML），
+  // 返回前必须过字节验活——终判落在音频魔数上，与 LX 链路同一标准
+  const detail = await verifyUrlLiveDetailed(data.url, fetch.bind(globalThis));
+  if (!detail.ok) {
+    diag(
+      `[网易兜底] outer 链接未通过字节验活 (headOk=${detail.headStatusOk}, probeOk=${detail.probeStatusOk}, kind=${detail.kind ?? "未识别"})，拒绝返回: ${data.url}`
+    );
+    return null;
+  }
+  diag(`[网易兜底] outer 链接验活通过 (kind=${detail.kind})`);
   return buildJsonResponse(data, "url", "netease");
 }
 
@@ -315,9 +330,10 @@ async function proxyPlaylistViaNetease(url: URL): Promise<Response | null> {
 /** GD 上游不可用（网络失败/521/5xx）时按类型走替代链；搜索带社区 API 降级（P3） */
 async function proxyApiViaNeteaseFallback(
   types: string,
-  url: URL
+  url: URL,
+  diagLines?: string[]
 ): Promise<Response> {
-  const fallbacks: Array<[string, (u: URL) => Promise<Response | null>]> = [
+  const fallbacks: Array<[string, (u: URL, d?: string[]) => Promise<Response | null>]> = [
     ["search", proxySearchViaNetease],
     ["lyric", proxyLyricViaNetease],
     ["pic", proxyPicViaNetease],
@@ -330,7 +346,7 @@ async function proxyApiViaNeteaseFallback(
     if (types !== fallbackType) {
       continue;
     }
-    const response = await handler(url);
+    const response = await handler(url, diagLines);
     if (response) {
       return response;
     }
@@ -375,7 +391,7 @@ async function proxyApiRequest(url: URL, request: Request, env: unknown): Promis
 
   if (!upstream) {
     // GD 网络层不可达 → 搜索/歌词/封面/榜单/URL 走网易替代
-    const response = await proxyApiViaNeteaseFallback(types, url);
+    const response = await proxyApiViaNeteaseFallback(types, url, diagLines);
     return await withDiag(response, types, diagLines);
   }
 
@@ -397,7 +413,7 @@ async function proxyApiRequest(url: URL, request: Request, env: unknown): Promis
 
   if (upstream.status >= 500) {
     // GD 521/5xx → 同样走网易替代；替代也失败时保持原有 502 行为
-    const fallbackResponse = await proxyApiViaNeteaseFallback(types, url);
+    const fallbackResponse = await proxyApiViaNeteaseFallback(types, url, diagLines);
     if (fallbackResponse.status === 200) {
       return await withDiag(fallbackResponse, types, diagLines);
     }

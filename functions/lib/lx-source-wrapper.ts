@@ -1,18 +1,45 @@
 /**
- * LX 源加载、鉴活与降级编排（PLAN.md 2.4 / 3.1.2）
+ * LX 源加载、鉴活与降级编排（PLAN.md 2.4 / 3.1.2；FIX2-PLAN P1 模块化执行）
  *
  * - 源脚本以固定版本随仓库发布（functions/lib/lx-source-*.js），经 lx-source-embed.ts
- *   在构建期嵌入为字符串常量（scripts/embed-lx-source.mjs 生成），严禁运行时动态拉取。
- * - 沙箱执行：new Function('globalThis', ...)，源脚本只能看到 lx 垫片与最小全局，
- *   且只具备 lx.request 网络能力（无 KV/D1/env/secret 访问面）。
+ *   嵌入为字符串常量（scripts/embed-lx-source.mjs 生成，构建期一致性测试把关），
+ *   严禁运行时动态拉取。
+ * - 模块化执行（FIX2-PLAN P1）：workerd 禁止 new Function/eval（预览实测 EvalError，
+ *   假说 B 根因），源脚本经 lx-source-module.ts 静态打包、模块顶层执行：
+ *   单例垫片先注入 globalThis.lx，源脚本顶层注册 handler 并 send inited。
+ *   每次调用在单例垫片上按请求配置钳制/日志（configure），多预算并发由垫片兜底。
  * - 竞速与超时：源脚本内部按平台固定顺序串行尝试后端（官方脚本不可改动），
  *   垫片将单请求超时钳制到 BACKEND_TIMEOUT_MS，并对整次调用施加 TOTAL_TIMEOUT_MS
  *   总预算（超时 fail-fast 剩余后端），Promise.race 兜底外层超时。
- * - Worker 侧验活：返回 URL 经 Level1 HEAD → Level2 Range(1KB) 校验后才返回给前端。
+ * - Worker 侧验活：返回 URL 经 Level1 HEAD → Level2 Range(4KB) + 音频魔数校验后才返回给前端。
  */
 
-import { createLxShim, type LxShim } from "./lx-shim";
+import { type LxShim } from "./lx-shim";
+import { lxSourceShim } from "./lx-source-module";
 import { LX_SOURCE_FILES } from "./lx-source-embed";
+
+/** 模块化源脚本只加载一次（单例垫片）；失败不缓存拒绝，后续调用可重试并再次输出诊断 */
+let singletonLoad: Promise<LxShim> | null = null;
+
+function loadLxSourceModule(log: (message: string, ...rest: unknown[]) => void): Promise<LxShim> {
+  if (!singletonLoad) {
+    singletonLoad = (async () => {
+      const startedAt = Date.now();
+      try {
+        // lx-source-module 的 import 顺序保证：单例垫片先注入 globalThis.lx，
+        // 源脚本顶层随后执行（注册 handler + inited + 预热请求）
+        const mod = await import("./lx-source-module");
+        log(`[LX] 模块化源脚本顶层执行完成 (${Date.now() - startedAt}ms)`);
+        return mod.lxSourceShim;
+      } catch (error) {
+        log("[LX] 源脚本模块执行异常:", error);
+        singletonLoad = null;
+        throw error instanceof Error ? error : new Error(String(error));
+      }
+    })();
+  }
+  return singletonLoad;
+}
 
 export interface LxSourceEntry {
   version: string;
@@ -94,8 +121,13 @@ export async function readSourceScript(fileName: string, env: unknown): Promise<
 }
 
 /**
- * 加载并执行源脚本。每次调用独立加载（加载即注册 handler 并 send inited），
- * 可播 URL 的性能缓存由 proxy.ts 的边缘缓存承担。
+ * 加载 LX 源（FIX2-PLAN P1 模块化执行版）。
+ *
+ * workerd 禁止 new Function/eval（预览实测 EvalError），源脚本改为构建期静态打包 +
+ * 模块顶层执行：lx-source-module.ts 先加载单例垫片（注入 globalThis.lx），再执行源
+ * 脚本（注册 handler、send inited、发出 lerd/星海预热请求）。本函数不再执行脚本，
+ * 只在单例垫片上按当前请求配置（预算钳制、fetch、日志），返回统一加载结果。
+ * 同一 isolate 重复调用零重复加载；多预算并发由垫片 budgetDeadlineMs 语义兜底。
  */
 export async function loadLxSource(
   sourceKey: string,
@@ -109,41 +141,36 @@ export async function loadLxSource(
     return null;
   }
 
-  let sourceCode: string;
+  // 打包版源脚本一致性在构建期测试保证（嵌入常量与仓库文件逐字节一致）；
+  // 运行时执行固定走构建期模块，KV 热覆盖不再参与执行（见 REPORT3 已知缺口）
+  let singleton: LxShim;
   try {
-    sourceCode = await readSourceScript(entry.file, env);
-  } catch (error) {
-    log(`[LX] 无法读取源脚本 ${entry.file}:`, error);
+    singleton = await loadLxSourceModule(log);
+  } catch {
     return null;
   }
 
-  const shim = createLxShim(fetchImpl, {
-    maxRequestTimeoutMs: readNumberEnv(env, "LX_BACKEND_TIMEOUT_MS", BACKEND_TIMEOUT_MS),
-    log,
-  });
-
-  try {
-    const sandboxGlobal = { lx: shim.api };
-    const moduleObj = { exports: {} as Record<string, unknown> };
-    const executor = new Function("globalThis", "exports", "module", sourceCode);
-    executor(sandboxGlobal, moduleObj.exports, moduleObj);
-  } catch (error) {
-    log("[LX] 源脚本执行异常:", error);
-    return null;
-  }
-
-  if (!shim.requestHandler) {
+  if (!singleton.requestHandler) {
     log("[LX] 源脚本未注册 request handler");
     return null;
   }
-  if (!shim.initedPayload || shim.initedPayload.status !== true) {
+  if (!singleton.initedPayload || singleton.initedPayload.status !== true) {
     log("[LX] 源脚本未发出成功的 inited 信号");
     return null;
   }
 
-  const platforms = Object.keys(shim.initedPayload.sources || {});
-  log(`[LX] 源加载成功: ${sourceKey} ${entry.version}，平台: ${platforms.join(",")}`);
-  return { shim, sourceKey, version: entry.version, initedPlatforms: platforms };
+  const backendTimeoutMs = readNumberEnv(env, "LX_BACKEND_TIMEOUT_MS", BACKEND_TIMEOUT_MS);
+  singleton.configure({
+    fetchImpl,
+    maxRequestTimeoutMs: backendTimeoutMs,
+    log,
+  });
+
+  const platforms = Object.keys(singleton.initedPayload.sources || {});
+  log(
+    `[LX] 源加载成功: ${sourceKey} ${entry.version}，平台: ${platforms.join(",")}, 单请求钳制 ${backendTimeoutMs}ms`
+  );
+  return { shim: singleton, sourceKey, version: entry.version, initedPlatforms: platforms };
 }
 
 export interface LivenessConfig {

@@ -73,6 +73,8 @@ export class LxShim {
   private readonly eventHandlers: Record<string, LxEventHandler[]> = {};
   /** 当前 handleMusicUrlRequest 调用的总预算截止时间（0 = 无预算） */
   private budgetDeadlineMs = 0;
+  /** 是否有 handleMusicUrlRequest 在执行中（单例垫片的并发标记） */
+  private handlerBusy = false;
   /** handleMusicUrlRequest 期间发出的 lx.request 统计（FIX-PLAN P0 观测） */
   private _requestCount = 0;
   private _failedRequestCount = 0;
@@ -115,9 +117,31 @@ export class LxShim {
   }
 
   constructor(
-    private readonly fetchImpl: typeof fetch,
+    private fetchImpl: typeof fetch,
     private readonly options: LxShimOptions = {}
   ) {}
+
+  /**
+   * 单例垫片的每请求配置（FIX2-PLAN P1）。
+   * workerd 禁止 new Function/eval（预览实测 EvalError），源脚本改为构建期模块化执行，
+   * 垫片只能创建一次；每次取链按请求的 env / 调用方注入 fetchImpl 与日志通道。
+   */
+  configure(opts: {
+    fetchImpl?: typeof fetch;
+    maxRequestTimeoutMs?: number;
+    log?: (message: string, ...rest: unknown[]) => void;
+  }): void {
+    if (opts.fetchImpl) {
+      this.fetchImpl = opts.fetchImpl;
+    }
+    if (opts.maxRequestTimeoutMs != null) {
+      (this.options as { maxRequestTimeoutMs?: number }).maxRequestTimeoutMs =
+        opts.maxRequestTimeoutMs;
+    }
+    if (opts.log) {
+      (this.options as { log?: LxShimOptions["log"] }).log = opts.log;
+    }
+  }
 
   /** 注入源脚本沙箱的 lx 对象 */
   get api(): Record<string, unknown> {
@@ -269,7 +293,14 @@ export class LxShim {
     }
   }
 
-  /** 执行源脚本注册的 musicUrl 处理器（带总预算） */
+  /**
+   * 执行源脚本注册的 musicUrl 处理器（带总预算）。
+   *
+   * 并发安全说明：垫片是模块级单例（workerd 禁止 new Function，源脚本改为构建期
+   * 模块化执行后只能加载一次），同一 isolate 的并发取链共用一个 budgetDeadlineMs。
+   * 全局预算常量（LX_TOTAL_TIMEOUT_MS）下并发覆盖无副作用；若预算配置不同，
+   * 串行化等待前一调用结束，保证每个调用拿到完整预算窗口。
+   */
   async handleMusicUrlRequest(
     source: string,
     musicInfo: Record<string, unknown>,
@@ -279,9 +310,22 @@ export class LxShim {
     if (!this.requestHandler) {
       throw new Error("[LX] 源未初始化（缺少 request handler）");
     }
+    if (
+      this.handlerBusy &&
+      opts.budgetMs &&
+      opts.budgetMs > 0 &&
+      this.budgetDeadlineMs > Date.now() + opts.budgetMs
+    ) {
+      // 上一调用的预算窗口延伸到本调用之后：等它结束再计时，避免本调用预算被截短
+      while (this.handlerBusy && this.budgetDeadlineMs > Date.now()) {
+        const waitMs = Math.min(50, Math.max(1, this.budgetDeadlineMs - Date.now()));
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      }
+    }
     if (opts.budgetMs && opts.budgetMs > 0) {
       this.budgetDeadlineMs = Date.now() + opts.budgetMs;
     }
+    this.handlerBusy = true;
     try {
       const raw = await this.requestHandler({
         action: "musicUrl",
@@ -297,6 +341,7 @@ export class LxShim {
       }
       throw new Error("[LX] 源 handler 返回了无法识别的结果");
     } finally {
+      this.handlerBusy = false;
       this.budgetDeadlineMs = 0;
     }
   }

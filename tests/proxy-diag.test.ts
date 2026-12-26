@@ -32,14 +32,17 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+const MP3_BYTES = new Uint8Array([0xff, 0xfb, 0x90, 0x00, 0x01]);
+
 describe("types=url 诊断注入（假说区分）", () => {
-  it("LX 被禁用 + GD 不可达 + 网易兜底可用 → 响应带 diag 标记禁用原因（假说 B 通道）", async () => {
+  it("LX 被禁用 + GD 不可达 + 网易兜底 outer 验活通过 → 200 带 diag 标记禁用原因（假说 B 通道）", async () => {
     stubFetch([
       { match: /gdstudio\.xyz/, respond: () => Promise.reject(new Error("network down")) },
       {
         match: /song\/detail/,
         respond: () => new Response(JSON.stringify({ songs: [{ id: 186016 }] }), { status: 200 }),
       },
+      { match: /song\/media\/outer/, respond: () => new Response(MP3_BYTES, { status: 200 }) },
     ]);
     const response = await onRequest({
       request: makeRequest("types=url&source=netease&id=186016&br=320"),
@@ -51,7 +54,37 @@ describe("types=url 诊断注入（假说区分）", () => {
     const diag = data.diag as string[];
     expect(Array.isArray(diag)).toBe(true);
     expect(diag.some((line) => line.includes("[LX] 已被环境变量禁用"))).toBe(true);
+    expect(diag.some((line) => line.includes("outer 链接验活通过"))).toBe(true);
     expect(response.headers.get("X-Lx-Diag-Included")).toBe("1");
+  });
+
+  it("LX 被禁用 + 网易兜底 outer 返回 HTML → 502 拒绝假活链，diag 记录验活失败", async () => {
+    stubFetch([
+      { match: /gdstudio\.xyz/, respond: () => Promise.reject(new Error("network down")) },
+      {
+        match: /song\/detail/,
+        respond: () => new Response(JSON.stringify({ songs: [{ id: 186016 }] }), { status: 200 }),
+      },
+      {
+        match: /song\/media\/outer/,
+        respond: () =>
+          new Response("<!DOCTYPE html><html>404</html>", {
+            status: 200,
+            headers: { "Content-Type": "text/html" },
+          }),
+      },
+    ]);
+    const response = await onRequest({
+      request: makeRequest("types=url&source=netease&id=186016&br=320"),
+      env: { LX_ENABLE: "false" },
+    });
+    expect(response.status).toBe(502);
+    const data = await readJson(response);
+    expect(data.error).toBe("upstream_unavailable");
+    const diag = data.diag as string[];
+    expect(
+      diag.some((line) => line.includes("outer 链接未通过字节验活") && line.includes("拒绝返回"))
+    ).toBe(true);
   });
 
   it("LX 启用但后端全失败 + GD 不可达 + 网易兜底失败 → 502 带 LX 加载成功与后端统计 diag", async () => {

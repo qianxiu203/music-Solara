@@ -8,7 +8,7 @@
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
-    "allowJs": false,
+    "allowJs": true,
     "resolveJsonModule": false,
     "isolatedModules": true,
     "forceConsistentCasingInFileNames": true
