@@ -380,15 +380,15 @@ describe("预算控制（并行竞速替代：钳制 + 总预算）", () => {
   });
 });
 
-// ============ FIX-PLAN P0：预算收紧 + 后端观测日志 ============
+// ============ FIX-PLAN P0 / FIX2-PLAN P1：预算常量 + 后端观测日志 ============
 
-describe("P0 预算常量（FIX-PLAN 2.2：2000/5000 → 1200/3000）", () => {
-  it("默认 BACKEND_TIMEOUT_MS=1200、TOTAL_TIMEOUT_MS=3000", () => {
+describe("P0 预算常量（FIX2-PLAN：总预算放宽到 6500ms 覆盖链头死后端）", () => {
+  it("默认 BACKEND_TIMEOUT_MS=1200、TOTAL_TIMEOUT_MS=6500", () => {
     expect(BACKEND_TIMEOUT_MS).toBe(1200);
-    expect(TOTAL_TIMEOUT_MS).toBe(3000);
+    expect(TOTAL_TIMEOUT_MS).toBe(6500);
   });
 
-  it("默认配置下 fetchLxUrl 全链失败耗时 < 5s（旧默认 2000+5000+1.5s 兜底会到 6.5s+）", async () => {
+  it("默认配置下 fetchLxUrl 全链失败耗时 < 10s（6500 预算 + 1.5s 兜底余量）", async () => {
     const fetchImpl = makeFetch(() => new Promise<Response>(() => {}));
     const start = Date.now();
     const url = await fetchLxUrl({
@@ -401,8 +401,8 @@ describe("P0 预算常量（FIX-PLAN 2.2：2000/5000 → 1200/3000）", () => {
     });
     const elapsed = Date.now() - start;
     expect(url).toBeNull();
-    expect(elapsed).toBeLessThan(5000);
-  });
+    expect(elapsed).toBeLessThan(10000);
+  }, 15000);
 });
 
 describe("P0 后端观测日志（[LX] 后端请求 host ✓/✗ 与请求统计）", () => {

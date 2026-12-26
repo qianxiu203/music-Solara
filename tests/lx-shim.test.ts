@@ -268,6 +268,36 @@ describe("recentRequestOutcomes 结果样本（FIX2-PLAN P0 诊断）", () => {
     shim.resetRequestStats();
     expect(shim.recentRequestOutcomes).toEqual([]);
   });
+
+  it("代际隔离：reset 后迟到的旧代际完成不计入新调用统计（FIX2-PLAN P1）", async () => {
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const fetchImpl = vi.fn(async (url: string | URL | Request) => {
+      const u = String(url);
+      if (u.includes("hang")) {
+        await firstGate;
+        return new Response("late", { status: 200 });
+      }
+      return jsonResponse({ ok: 1 });
+    });
+    const shim = createLxShim(fetchImpl as unknown as typeof fetch, { log: () => {} });
+    const firstDone = (async () => {
+      await shim.request("http://old.test/hang", {}, () => {});
+    })();
+    // 旧请求仍在飞：reset 开启新代际
+    shim.resetRequestStats();
+    await shim.request("http://new.test/ok", {}, () => {});
+    expect(shim.requestCount).toBe(1);
+    expect(shim.recentRequestOutcomes).toEqual(["new.test=200"]);
+    releaseFirst();
+    await firstDone.catch(() => {});
+    // 迟到完成不得污染新代际
+    expect(shim.requestCount).toBe(1);
+    expect(shim.failedRequestCount).toBe(0);
+    expect(shim.recentRequestOutcomes).toEqual(["new.test=200"]);
+  });
 });
 
 describe("LxShim.utils", () => {

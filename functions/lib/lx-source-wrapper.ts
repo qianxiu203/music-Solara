@@ -62,11 +62,12 @@ export const DEFAULT_LX_SOURCE = "jiaru1_yinyueyuan";
 export type SourceKey = keyof typeof LX_SOURCES;
 
 /** 配置（PLAN.md 2.4.1/2.4.2，可用环境变量覆盖）
- * FIX-PLAN P0：默认预算收紧到 1.2s/3s——源脚本链在 Worker 出口实测后端普遍失联，
- * 串行链在预算内能扫到的后端数量与预算成正比，长预算只会把整条链拖到超时；
- * 仍可用 LX_BACKEND_TIMEOUT_MS / LX_TOTAL_TIMEOUT_MS 环境变量调宽。 */
+ * FIX-PLAN P0 曾把总预算收紧到 3s；FIX2-PLAN 预览实测：wy 链头 5-6 个后端全死后端
+ * （403/429/timeout）就会耗尽 3s，链中后段的可用后端（长青/直链组）永远轮不到。
+ * 单请求仍钳制 1200ms（后端普遍 1s 内给出判定），总预算放宽到 6500ms ≈ 可扫
+ * 5-8 个后端；仍可用 LX_BACKEND_TIMEOUT_MS / LX_TOTAL_TIMEOUT_MS 环境变量调整。 */
 export const BACKEND_TIMEOUT_MS = 1200;
-export const TOTAL_TIMEOUT_MS = 3000;
+export const TOTAL_TIMEOUT_MS = 6500;
 export const VERIFY_TIMEOUT_MS = 1500;
 
 export interface LxLoadResult {

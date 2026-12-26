@@ -82,6 +82,12 @@ export class LxShim {
   private _maxInFlightRequests = 0;
   /** 最近后端请求结果滚动记录（诊断用，每请求一条，保留最近 30 条） */
   private _recentRequestOutcomes: string[] = [];
+  /**
+   * 统计代际（FIX2-PLAN P1）：race/预算超时返回后，已发起的后端请求仍在飞，
+   * 其完成事件不得计入下一次调用的统计。resetRequestStats 递增代际，
+   * performRequest 只把"发起时代际 === 当前代际"的完成计入统计与样本。
+   */
+  private _generation = 0;
 
   /** 本次 handleMusicUrlRequest 调用发出的请求数 */
   get requestCount(): number {
@@ -109,6 +115,7 @@ export class LxShim {
 
   /** 重置统计（每次 handleMusicUrlRequest 前由 wrapper 调用） */
   resetRequestStats(): void {
+    this._generation += 1;
     this._requestCount = 0;
     this._failedRequestCount = 0;
     this._inFlightRequests = 0;
@@ -241,6 +248,7 @@ export class LxShim {
     } catch {
       host = url.slice(0, 40);
     }
+    const generation = this._generation;
     this._requestCount += 1;
     this._inFlightRequests += 1;
     this._maxInFlightRequests = Math.max(this._maxInFlightRequests, this._inFlightRequests);
@@ -255,12 +263,15 @@ export class LxShim {
       const bodyText = await response.text();
       const durationMs = Date.now() - startedAt;
       const ok = response.status >= 200 && response.status < 300;
-      if (!ok) {
-        this._failedRequestCount += 1;
-      }
-      this._recentRequestOutcomes.push(`${host}=${response.status}`);
-      if (this._recentRequestOutcomes.length > 30) {
-        this._recentRequestOutcomes.shift();
+      // race/预算超时后 resetRequestStats 已推进代际：迟到的完成不计入新调用统计
+      if (generation === this._generation) {
+        if (!ok) {
+          this._failedRequestCount += 1;
+        }
+        this._recentRequestOutcomes.push(`${host}=${response.status}`);
+        if (this._recentRequestOutcomes.length > 30) {
+          this._recentRequestOutcomes.shift();
+        }
       }
       this.log(`[LX] 后端请求 ${host} ${ok ? "✓" : "✗"} HTTP ${response.status} ${durationMs}ms`);
 
@@ -275,13 +286,15 @@ export class LxShim {
       };
     } catch (error) {
       // 网络错误/超时统一抛出，源脚本按"该后端失败"处理并尝试下一个
-      this._failedRequestCount += 1;
       const durationMs = Date.now() - startedAt;
       const message = error instanceof Error ? error.message : String(error);
       const timedOut = message.includes("abort") || message.includes("Abort");
-      this._recentRequestOutcomes.push(`${host}=${timedOut ? "timeout" : "error"}`);
-      if (this._recentRequestOutcomes.length > 30) {
-        this._recentRequestOutcomes.shift();
+      if (generation === this._generation) {
+        this._failedRequestCount += 1;
+        this._recentRequestOutcomes.push(`${host}=${timedOut ? "timeout" : "error"}`);
+        if (this._recentRequestOutcomes.length > 30) {
+          this._recentRequestOutcomes.shift();
+        }
       }
       this.log(
         `[LX] 后端请求 ${host} ✗ ${durationMs}ms (${timedOut ? "timeout" : message})`
