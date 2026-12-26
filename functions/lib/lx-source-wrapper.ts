@@ -34,9 +34,12 @@ export const LX_SOURCES: Record<string, LxSourceEntry> = {
 export const DEFAULT_LX_SOURCE = "jiaru1_yinyueyuan";
 export type SourceKey = keyof typeof LX_SOURCES;
 
-/** 配置（PLAN.md 2.4.1/2.4.2，可用环境变量覆盖） */
-export const BACKEND_TIMEOUT_MS = 2000;
-export const TOTAL_TIMEOUT_MS = 5000;
+/** 配置（PLAN.md 2.4.1/2.4.2，可用环境变量覆盖）
+ * FIX-PLAN P0：默认预算收紧到 1.2s/3s——源脚本链在 Worker 出口实测后端普遍失联，
+ * 串行链在预算内能扫到的后端数量与预算成正比，长预算只会把整条链拖到超时；
+ * 仍可用 LX_BACKEND_TIMEOUT_MS / LX_TOTAL_TIMEOUT_MS 环境变量调宽。 */
+export const BACKEND_TIMEOUT_MS = 1200;
+export const TOTAL_TIMEOUT_MS = 3000;
 export const VERIFY_TIMEOUT_MS = 1500;
 
 export interface LxLoadResult {
@@ -146,9 +149,81 @@ export async function loadLxSource(
 export interface LivenessConfig {
   quickHead: (url: string, timeoutMs: number) => Promise<boolean>;
   rangeCheck: (url: string, timeoutMs: number) => Promise<boolean>;
+  /** Level 3：读响应前几 KB 做音频魔数校验；缺省时验活只查 HTTP 状态（保持旧测试桩兼容） */
+  byteCheck?: (url: string, timeoutMs: number) => Promise<boolean>;
 }
 
-/** Level1 HEAD / Level2 Range 验活（Worker fetch 实现） */
+export type AudioKind = "mp3" | "m4a" | "flac" | "ogg" | "wav";
+
+/** 音频魔数识别（FIX-PLAN P1）：命中返回格式，未识别返回 null（含 HTML 错误页） */
+export function detectAudioKind(buffer: ArrayBuffer): AudioKind | null {
+  const bytes = new Uint8Array(buffer);
+  if (bytes.length < 4) {
+    return null;
+  }
+  if (bytes[0] === 0x3c) {
+    // '<' 开头：HTML 错误页（<!DOCTYPE / <html> 等）
+    return null;
+  }
+  if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+    return "mp3"; // "ID3" 标签头
+  }
+  if (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0 && (bytes[1] & 0x18) !== 0x08) {
+    return "mp3"; // MPEG frame sync（0xFFFx/0xFFEx；0xFF 0xF8/0x78 为无效版本）
+  }
+  if (bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) {
+    return "m4a"; // ISO-BMFF "ftyp"（偏移 4）
+  }
+  if (bytes[0] === 0x66 && bytes[1] === 0x4c && bytes[2] === 0x61 && bytes[3] === 0x43) {
+    return "flac"; // "fLaC"
+  }
+  if (bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67 && bytes[3] === 0x53) {
+    return "ogg"; // "OggS"
+  }
+  if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46) {
+    return "wav"; // "RIFF"
+  }
+  return null;
+}
+
+/** 读取响应体前 maxBytes 字节后立即 cancel，避免 CDN 忽略 Range 时下载整首歌 */
+async function readBodyPrefix(response: Response, maxBytes: number): Promise<ArrayBuffer> {
+  const declared = Number(response.headers.get("content-length") || 0);
+  const body = response.body;
+  if (!body || (declared > 0 && declared <= maxBytes)) {
+    return response.arrayBuffer();
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  try {
+    while (received < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done || !value) {
+        break;
+      }
+      chunks.push(value);
+      received += value.length;
+    }
+  } finally {
+    try {
+      reader.cancel();
+    } catch {
+      // 流已结束/关闭，忽略
+    }
+  }
+  const merged = new Uint8Array(received);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return merged.buffer;
+}
+
+const LIVENESS_PROBE_BYTES = 4096;
+
+/** Level1 HEAD / Level2 Range / Level3 音频魔数验活（Worker fetch 实现） */
 export function defaultLivenessConfig(fetchImpl: typeof fetch): LivenessConfig {
   const requestLike = async (url: string, method: string, timeoutMs: number): Promise<boolean> => {
     const controller = new AbortController();
@@ -156,7 +231,7 @@ export function defaultLivenessConfig(fetchImpl: typeof fetch): LivenessConfig {
     try {
       const response = await fetchImpl(url, {
         method,
-        headers: method === "GET" ? { Range: "bytes=0-1024" } : undefined,
+        headers: method === "GET" ? { Range: `bytes=0-${LIVENESS_PROBE_BYTES - 1}` } : undefined,
         signal: controller.signal,
         redirect: "follow",
       });
@@ -168,13 +243,49 @@ export function defaultLivenessConfig(fetchImpl: typeof fetch): LivenessConfig {
     }
   };
 
+  // L2 与 L3 都是带 Range 的 GET：共用同一探测（状态 + 魔数缓存单槽），避免同一 URL 连打两次
+  let probedUrl: string | null = null;
+  let probedStatusOk = false;
+  let probedKind: AudioKind | null = null;
+
+  const probe = async (url: string, timeoutMs: number): Promise<{ statusOk: boolean; kind: AudioKind | null }> => {
+    if (url === probedUrl) {
+      return { statusOk: probedStatusOk, kind: probedKind };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetchImpl(url, {
+        method: "GET",
+        headers: { Range: `bytes=0-${LIVENESS_PROBE_BYTES - 1}` },
+        signal: controller.signal,
+        redirect: "follow",
+      });
+      const statusOk = response.status >= 200 && response.status < 400;
+      const kind = statusOk ? detectAudioKind(await readBodyPrefix(response, LIVENESS_PROBE_BYTES)) : null;
+      probedUrl = url;
+      probedStatusOk = statusOk;
+      probedKind = kind;
+      return { statusOk, kind };
+    } catch {
+      // 网络/超时失败不入缓存（URL 可能瞬断，后续重试应真实发请求）
+      return { statusOk: false, kind: null };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   return {
     quickHead: (url, timeoutMs) => requestLike(url, "HEAD", timeoutMs),
-    rangeCheck: (url, timeoutMs) => requestLike(url, "GET", timeoutMs),
+    rangeCheck: async (url, timeoutMs) => (await probe(url, timeoutMs)).statusOk,
+    byteCheck: async (url, timeoutMs) => {
+      const result = await probe(url, timeoutMs);
+      return result.statusOk && result.kind !== null;
+    },
   };
 }
 
-/** 三级验活编排：HEAD → Range → false（PLAN.md 2.4.2） */
+/** 三级验活编排：HEAD → Range → 音频魔数（FIX-PLAN 2.3 / PLAN.md 2.4.2） */
 export async function verifyUrlLive(
   url: string,
   fetchImpl: typeof fetch,
@@ -191,10 +302,24 @@ export async function verifyUrlLive(
     return false;
   }
 
-  if (await config.quickHead(url, timeoutMs)) {
-    return true;
+  // 实测教训（REPORT2 P1）：网易 outer 等假链接对 HEAD 返回 200、GET 返回 HTML，
+  // 仅凭状态码的 L1/L2 都会放行。因此终判必须落在字节魔数上：
+  // - 无 byteCheck 的自定义 config（旧测试桩/调用方）保持纯状态语义（L1→L2）；
+  // - 默认 config 的 L2 GET 自带魔数校验（probe），HEAD 只用来提前短路纯 5xx。
+  if (!config.byteCheck) {
+    if (await config.quickHead(url, timeoutMs)) {
+      return true;
+    }
+    return config.rangeCheck(url, timeoutMs);
   }
-  return config.rangeCheck(url, timeoutMs);
+
+  // HEAD 成功仍要过字节校验（HEAD 200 的 HTML 假链接）；HEAD 失败时 L2 GET 兜底
+  if (!(await config.quickHead(url, timeoutMs))) {
+    if (!(await config.rangeCheck(url, timeoutMs))) {
+      return false;
+    }
+  }
+  return config.byteCheck(url, timeoutMs);
 }
 
 export interface FetchLxUrlParams {
@@ -224,7 +349,9 @@ export async function fetchLxUrl(params: FetchLxUrlParams): Promise<string | nul
 
   const budgetMs = readNumberEnv(params.env, "LX_TOTAL_TIMEOUT_MS", TOTAL_TIMEOUT_MS);
 
-  const handlerCall = loadResult.shim
+  const shim = loadResult.shim;
+  shim.resetRequestStats();
+  const handlerCall = shim
     .handleMusicUrlRequest(params.platform, params.musicInfo, params.quality, { budgetMs })
     .then((result) => (result && typeof result.url === "string" && result.url ? result.url : null))
     .catch((error: unknown) => {
@@ -239,14 +366,18 @@ export async function fetchLxUrl(params: FetchLxUrlParams): Promise<string | nul
   // 总预算 + 1.5s 余量：即使源脚本内部卡死也不会拖垮 Worker
   const deadlineGuard = new Promise<null>((resolve) => setTimeout(() => resolve(null), budgetMs + 1500));
   const url = await Promise.race([handlerCall, deadlineGuard]);
+  log(
+    `[LX] 后端请求统计 (platform=${params.platform}): 共 ${shim.requestCount} 次, 失败 ${shim.failedRequestCount} 次, 并发峰值 ${shim.maxInFlightRequests}`
+  );
   if (!url) {
     log(`[LX] 未在预算 ${budgetMs}ms 内取得链接 (platform=${params.platform})`);
     return null;
   }
 
-  const live = await verifyUrlLive(url, params.fetchImpl, params.verify);
+  const liveness = params.verify || defaultLivenessConfig(params.fetchImpl);
+  const live = await verifyUrlLive(url, params.fetchImpl, liveness);
   if (!live) {
-    log(`[LX] 验活失败，降级: ${url.slice(0, 140)}`);
+    log(`[LX] 验活失败: 非音频文件（HTTP 状态可用但魔数未识别），降级: ${url.slice(0, 140)}`);
     return null;
   }
 

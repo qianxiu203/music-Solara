@@ -1,9 +1,16 @@
 /**
- * GD 搜索结果 → LX musicInfo 映射（PLAN.md 2.6 / 3.1.3）
+ * GD 搜索结果 → LX musicInfo 映射（PLAN.md 2.6 / 3.1.3，FIX-PLAN 2.4 P2）
  *
- * 实测（探路 + v1.0.5 脚本探针）确认的映射仅两类：
+ * 实测（探路 + v1.0.5 脚本探针 + Proxy get-trap 探测）确认的映射仅两类：
  *   netease → wy（数字 id 原样透传）
  *   kuwo    → kw（数字 rid 原样透传）
+ * 探针显示源脚本对各平台按序读取 musicInfo 的 songmid/hash/albumId/songId/copyrightId
+ * 等别名字段（getIdByFields 取第一个非空值），垫片统一填充同一 ID 值即可覆盖。
+ *
+ * kw 专修（FIX-PLAN 1.4/2.4）：GD 的 kuwo ID 可能带 MUSICRID_/kw_ 等前缀或 URL 形态，
+ * 部分后端（酷我官方 kuwo.cn/api/v1/music/url）要求纯数字 rid，前缀会导致必然 404；
+ * normalizeKuwoRid 提取首个 ≥4 位数字段。FIX-PLAN 2.4 建议的"含字母 url_id 优先"启发式
+ * 与上述实测冲突（酷我 rid 恒为数字），不予采纳。
  * joox / bilibili 无对应 LX 平台 → 不映射，直接走 GD 降级。
  * tx/kg/mg 为待实测项：ID 透传 + 全字段填充，失败自动降级 GD。
  */
@@ -78,6 +85,18 @@ function joinArtist(artist: string | string[] | undefined): string {
   return artist || "";
 }
 
+/**
+ * 酷我 ID 归一为纯数字 rid（FIX-PLAN P2）。
+ * 输入可能是 "MUSIC_123456"（酷我检索接口 MUSICRID 形态）、"kw_123456"、
+ * "http://www.kuwo.cn/yinyue/123456"（URL 形态）或已干净的 "123456"。
+ * 提取首个 ≥4 位数字段；无数字段时返回原值（交由后端链自行处理/失败降级）。
+ */
+export function normalizeKuwoRid(rawId: string | undefined | null): string {
+  const value = String(rawId || "").trim();
+  const match = value.match(/\d{4,}/);
+  return match ? match[0] : value;
+}
+
 /** GD 音质 br（128/192/320/999）→ LX 音质（128k/320k/flac） */
 export function mapQualityToLx(br: string): string {
   switch (String(br || "").trim()) {
@@ -105,9 +124,13 @@ export function mapGdToLxMusicInfo(gdSong: GdSearchResult): LxMusicInfo | null {
   }
 
   // GD 的 url_id 优先（播放链接 ID 可能与搜索 id 不同）
-  const primaryId = String(gdSong.url_id || gdSong.id || "").trim();
+  let primaryId = String(gdSong.url_id || gdSong.id || "").trim();
   if (!primaryId) {
     return null;
+  }
+  if (platform === "kw") {
+    // FIX-PLAN P2：酷我后端普遍要求纯数字 rid，带前缀的 MUSICRID_/kw_/URL 形态先归一
+    primaryId = normalizeKuwoRid(primaryId);
   }
 
   return {

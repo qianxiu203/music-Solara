@@ -5,10 +5,12 @@ import {
 } from "./lib/lx-source-wrapper";
 import { mapGdToLxMusicInfo, mapQualityToLx } from "./lib/song-id-mapper";
 import {
+  kuwoRsSearch,
   neteaseLyric,
   neteasePic,
   neteasePlaylist,
   neteaseSearch,
+  neteaseSearchViaMeting,
   neteaseSongUrl,
 } from "./lib/search-fallback";
 
@@ -166,6 +168,9 @@ async function proxyUrlViaLxSource(url: URL, env: unknown): Promise<Response | n
     logDebug(`[LX] 跳过：平台 ${gdSource} 无对应 LX 源，降级 GD`);
     return null;
   }
+  if (musicInfo.platform === "kw") {
+    logDebug(`[LX] kuwo 映射: ${gdSource} id=${id} → platform=kw rid=${musicInfo.id}`);
+  }
   const lxQuality = mapQualityToLx(br);
 
   logDebug(`[LX] 尝试获取播放链接 (platform=${musicInfo.platform}, quality=${lxQuality}, id=${id})`);
@@ -195,21 +200,39 @@ async function proxyUrlViaLxSource(url: URL, env: unknown): Promise<Response | n
   );
 }
 
-// ============ 搜索源替代（PLAN.md 2.3 方案 A：GD 不可用时走网易 API） ============
-
+// ============ 搜索源替代（PLAN.md 2.3 方案 A + FIX-PLAN 2.5 P3 社区降级链） ============
+// 实测（2026-12-26）：GD API 连接超时；网易 api/search/pc 返回 HTTP 200 + code:-462
+// 风控墙（非 FIX-PLAN 所述 429），neteaseSearch 映射不出歌曲返回 null。
+// 社区链：i-meto meting（实测存活）→ 酷我 r.s（实测存活）→ 网易 pc（风控恢复后生效）。
 async function proxySearchViaNetease(
   url: URL
 ): Promise<Response | null> {
   const keyword = url.searchParams.get("name") || "";
   const count = Number(url.searchParams.get("count")) || 20;
   const page = Number(url.searchParams.get("pages")) || 1;
+  const fetchImpl = fetch.bind(globalThis);
 
-  const results = await neteaseSearch(keyword, count, page, fetch.bind(globalThis));
-  if (!results) {
-    return null;
+  const results = await neteaseSearch(keyword, count, page, fetchImpl);
+  if (results && results.length > 0) {
+    logDebug(`[搜索替代] 网易搜索 "${keyword}" 返回 ${results.length} 条`);
+    return buildJsonResponse(results, "search", "netease");
   }
-  logDebug(`[搜索替代] GD 不可用，网易搜索 "${keyword}" 返回 ${results.length} 条`);
-  return buildJsonResponse(results, "search", "netease");
+  logDebug("[搜索] 网易 API 不可用（风控墙/限流），降级社区 API");
+
+  const metingResults = await neteaseSearchViaMeting(keyword, count, page, fetchImpl);
+  if (metingResults) {
+    logDebug(`[搜索] i-meto meting 成功，返回 ${metingResults.length} 条`);
+    return buildJsonResponse(metingResults, "search", "netease");
+  }
+  logDebug("[搜索] i-meto meting 不可用，降级酷我检索");
+
+  const kuwoResults = await kuwoRsSearch(keyword, count, page, fetchImpl);
+  if (kuwoResults) {
+    logDebug(`[搜索] 酷我 r.s 成功，返回 ${kuwoResults.length} 条`);
+    return buildJsonResponse(kuwoResults, "search", "kuwo");
+  }
+  logDebug("[搜索] 全部搜索降级链均失败");
+  return null;
 }
 
 async function proxyLyricViaNetease(url: URL): Promise<Response | null> {
@@ -230,6 +253,27 @@ async function proxyPicViaNetease(url: URL): Promise<Response | null> {
   return buildJsonResponse(data, "pic", "netease");
 }
 
+/**
+ * 酷我封面：pic_id 为 ALBUMID 时用 kuwo 官方专辑图接口（neteasePic 解析不了酷我 id）。
+ * GD 正常时 pic_id 就是 ALBUMID；kuwoRsSearch 的映射保持一致。
+ */
+async function proxyPicViaKuwo(url: URL): Promise<Response | null> {
+  const albumId = (url.searchParams.get("id") || "").trim();
+  if (!/^\d+$/.test(albumId)) {
+    return null;
+  }
+  const target = `https://img4.kuwo.cn/star/albumcover/${albumId}.jpg`;
+  try {
+    const response = await fetch(target, { method: "HEAD" });
+    if (response.status === 200) {
+      return buildJsonResponse({ url: target }, "pic", "kuwo");
+    }
+  } catch {
+    // 图床不可达时走 GD/netease 链
+  }
+  return null;
+}
+
 async function proxyUrlViaNetease(url: URL): Promise<Response | null> {
   const id = url.searchParams.get("id") || "";
   const data = await neteaseSongUrl(id, fetch.bind(globalThis));
@@ -248,7 +292,7 @@ async function proxyPlaylistViaNetease(url: URL): Promise<Response | null> {
   return buildJsonResponse(data, "playlist", "netease");
 }
 
-/** GD 上游不可用（网络失败/521/5xx）时按类型走网易替代 */
+/** GD 上游不可用（网络失败/521/5xx）时按类型走替代链；搜索带社区 API 降级（P3） */
 async function proxyApiViaNeteaseFallback(
   types: string,
   url: URL
@@ -257,6 +301,7 @@ async function proxyApiViaNeteaseFallback(
     ["search", proxySearchViaNetease],
     ["lyric", proxyLyricViaNetease],
     ["pic", proxyPicViaNetease],
+    ["pic", proxyPicViaKuwo],
     ["url", proxyUrlViaNetease],
     ["playlist", proxyPlaylistViaNetease],
   ];

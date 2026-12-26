@@ -4,6 +4,7 @@ import {
   isConfirmedPlatform,
   mapGdToLxMusicInfo,
   mapQualityToLx,
+  normalizeKuwoRid,
   UNSUPPORTED_SOURCES,
 } from "../functions/lib/song-id-mapper";
 
@@ -95,5 +96,63 @@ describe("musicInfo 全字段填充（脚本探针实测：各后端读取不同
 
   it("空 ID 返回 null", () => {
     expect(mapGdToLxMusicInfo({ ...gdSong, id: "" })).toBeNull();
+  });
+});
+
+describe("normalizeKuwoRid 酷我 rid 归一（FIX-PLAN P2）", () => {
+  it.each([
+    ["MUSIC_443391658", "443391658"],
+    ["kw_186016", "186016"],
+    ["http://www.kuwo.cn/yinyue/189860901", "189860901"],
+    ["186016", "186016"],
+    ["  99999  ", "99999"],
+  ])("%s → %s", (input, expected) => {
+    expect(normalizeKuwoRid(input)).toBe(expected);
+  });
+
+  it("无数字段保留原值（交由后端链失败降级）", () => {
+    expect(normalizeKuwoRid("abc")).toBe("abc");
+    expect(normalizeKuwoRid("")).toBe("");
+  });
+
+  it("提取首个 ≥4 位数字段（短数字不属于 rid）", () => {
+    expect(normalizeKuwoRid("kw-88-186016")).toBe("186016");
+  });
+});
+
+describe("kw 平台映射（酷我 ID 归一进 musicInfo）", () => {
+  it("GD kuwo 结果带 MUSICRID_ 前缀 → 归一为纯数字 rid", () => {
+    const info = mapGdToLxMusicInfo({
+      id: "MUSIC_443391658",
+      name: "晴天",
+      artist: "周杰伦",
+      source: "kuwo",
+    });
+    expect(info).not.toBeNull();
+    expect(info?.platform).toBe("kw");
+    expect(info?.id).toBe("443391658");
+    expect(info?.rid).toBe("443391658");
+    expect(info?.songmid).toBe("443391658");
+  });
+
+  it("url_id 带前缀时也归一（url_id 优先取值后处理）", () => {
+    const info = mapGdToLxMusicInfo({
+      id: "111",
+      url_id: "kw_189860901",
+      name: "晴天",
+      artist: "周杰伦",
+      source: "kuwo",
+    });
+    expect(info?.id).toBe("189860901");
+  });
+
+  it("纯数字 rid 原样透传", () => {
+    const info = mapGdToLxMusicInfo({ id: "186016", name: "晴天", artist: "周杰伦", source: "kuwo" });
+    expect(info?.id).toBe("186016");
+  });
+
+  it("netease 平台不受 rid 归一影响", () => {
+    const info = mapGdToLxMusicInfo({ id: "186016", name: "晴天", artist: "周杰伦", source: "netease" });
+    expect(info?.id).toBe("186016");
   });
 });

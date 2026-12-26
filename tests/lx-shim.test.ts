@@ -165,6 +165,70 @@ describe("md5 纯 JS 实现", () => {
   });
 });
 
+describe("请求统计与后端日志（FIX-PLAN P0 观测）", () => {
+  it("handleMusicUrlRequest 期间统计请求数/失败数/并发峰值，并逐请求打日志", async () => {
+    const logs: string[] = [];
+    const fetchImpl = vi.fn(async (_url, init?: RequestInit) => {
+      // 并发窗口：两个重叠请求 → maxInFlight 应为 2
+      await new Promise((r) => setTimeout(r, init?.method === "POST" ? 20 : 5));
+      return jsonResponse({ ok: 1 });
+    });
+    const shim = createLxShim(fetchImpl as unknown as typeof fetch, { log: (m) => logs.push(m) });
+    shim.on(EVENT_NAMES.request, async () => {
+      await Promise.all([
+        shim.request("http://api.test/a", {}, () => {}),
+        shim.request("http://api.test/b", { method: "POST" }, () => {}),
+      ]);
+      return "http://example.test/song.mp3";
+    });
+    shim.resetRequestStats();
+    await shim.handleMusicUrlRequest("wy", {}, "320k");
+    expect(shim.requestCount).toBe(2);
+    expect(shim.failedRequestCount).toBe(0);
+    expect(shim.maxInFlightRequests).toBe(2);
+    expect(logs.filter((l) => l.includes("[LX] 后端请求 api.test ✓"))).toHaveLength(2);
+  });
+
+  it("失败请求计入 failedRequestCount 且日志带 ✗", async () => {
+    const logs: string[] = [];
+    const fetchImpl = vi.fn(async () => {
+      throw new Error("boom");
+    });
+    const shim = createLxShim(fetchImpl as unknown as typeof fetch, { log: (m) => logs.push(m) });
+    shim.on(EVENT_NAMES.request, async () => {
+      await shim.request("http://api.test/fail", {}, () => {}).catch(() => {});
+      return "http://example.test/song.mp3";
+    });
+    shim.resetRequestStats();
+    await shim.handleMusicUrlRequest("wy", {}, "320k");
+    expect(shim.requestCount).toBe(1);
+    expect(shim.failedRequestCount).toBe(1);
+    expect(logs.some((l) => l.includes("[LX] 后端请求 api.test ✗") && l.includes("boom"))).toBe(true);
+  });
+
+  it("非 2xx 上游响应计入失败数", async () => {
+    const logs: string[] = [];
+    const fetchImpl = vi.fn(async () => new Response("err", { status: 502 }));
+    const shim = createLxShim(fetchImpl as unknown as typeof fetch, { log: (m) => logs.push(m) });
+    shim.on(EVENT_NAMES.request, async () => {
+      await shim.request("http://api.test/502", {}, () => {}).catch(() => {});
+      return "http://example.test/song.mp3";
+    });
+    shim.resetRequestStats();
+    await shim.handleMusicUrlRequest("wy", {}, "320k");
+    expect(shim.failedRequestCount).toBe(1);
+    expect(logs.some((l) => l.includes("✗ HTTP 502"))).toBe(true);
+  });
+
+  it("resetRequestStats 清零统计", () => {
+    const shim = createLxShim(async () => jsonResponse({}));
+    shim.resetRequestStats();
+    expect(shim.requestCount).toBe(0);
+    expect(shim.failedRequestCount).toBe(0);
+    expect(shim.maxInFlightRequests).toBe(0);
+  });
+});
+
 describe("LxShim.utils", () => {
   it("utils.crypto.md5 暴露给沙箱 api", () => {
     const shim = new LxShim(async () => jsonResponse({}));

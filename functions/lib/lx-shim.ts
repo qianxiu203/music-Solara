@@ -73,6 +73,34 @@ export class LxShim {
   private readonly eventHandlers: Record<string, LxEventHandler[]> = {};
   /** 当前 handleMusicUrlRequest 调用的总预算截止时间（0 = 无预算） */
   private budgetDeadlineMs = 0;
+  /** handleMusicUrlRequest 期间发出的 lx.request 统计（FIX-PLAN P0 观测） */
+  private _requestCount = 0;
+  private _failedRequestCount = 0;
+  private _inFlightRequests = 0;
+  private _maxInFlightRequests = 0;
+
+  /** 本次 handleMusicUrlRequest 调用发出的请求数 */
+  get requestCount(): number {
+    return this._requestCount;
+  }
+
+  /** 其中失败（网络错误/超时/预算耗尽/上游非 2xx）的请求数 */
+  get failedRequestCount(): number {
+    return this._failedRequestCount;
+  }
+
+  /** 并发峰值（真并行时 >1；串行链恒为 1） */
+  get maxInFlightRequests(): number {
+    return this._maxInFlightRequests;
+  }
+
+  /** 重置统计（每次 handleMusicUrlRequest 前由 wrapper 调用） */
+  resetRequestStats(): void {
+    this._requestCount = 0;
+    this._failedRequestCount = 0;
+    this._inFlightRequests = 0;
+    this._maxInFlightRequests = 0;
+  }
 
   constructor(
     private readonly fetchImpl: typeof fetch,
@@ -170,6 +198,16 @@ export class LxShim {
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const startedAt = Date.now();
+    let host = "";
+    try {
+      host = new URL(url).host;
+    } catch {
+      host = url.slice(0, 40);
+    }
+    this._requestCount += 1;
+    this._inFlightRequests += 1;
+    this._maxInFlightRequests = Math.max(this._maxInFlightRequests, this._inFlightRequests);
     try {
       const response = await this.fetchImpl(url, {
         method,
@@ -179,6 +217,13 @@ export class LxShim {
       } as RequestInit);
 
       const bodyText = await response.text();
+      const durationMs = Date.now() - startedAt;
+      const ok = response.status >= 200 && response.status < 300;
+      if (!ok) {
+        this._failedRequestCount += 1;
+      }
+      this.log(`[LX] 后端请求 ${host} ${ok ? "✓" : "✗"} HTTP ${response.status} ${durationMs}ms`);
+
       const responseHeaders: Record<string, string> = {};
       response.headers.forEach((value: string, key: string) => {
         responseHeaders[key] = value;
@@ -190,8 +235,17 @@ export class LxShim {
       };
     } catch (error) {
       // 网络错误/超时统一抛出，源脚本按"该后端失败"处理并尝试下一个
+      this._failedRequestCount += 1;
+      const durationMs = Date.now() - startedAt;
+      const message = error instanceof Error ? error.message : String(error);
+      this.log(
+        `[LX] 后端请求 ${host} ✗ ${durationMs}ms (${
+          message.includes("abort") || message.includes("Abort") ? "timeout" : message
+        })`
+      );
       throw error instanceof Error ? error : new Error(String(error));
     } finally {
+      this._inFlightRequests -= 1;
       clearTimeout(timer);
     }
   }
