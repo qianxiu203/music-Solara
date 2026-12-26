@@ -7,6 +7,7 @@ import {
   loadLxSource,
   LX_SOURCES,
   verifyUrlLive,
+  verifyUrlLiveDetailed,
   defaultLivenessConfig,
   detectAudioKind,
   BACKEND_TIMEOUT_MS,
@@ -158,6 +159,48 @@ describe("verifyUrlLive 三级验活", () => {
     });
     await verifyUrlLive("https://cdn.test/song.flac", spyFetch);
     expect(seenRange).toBe("bytes=0-4095");
+  });
+});
+
+describe("verifyUrlLiveDetailed 诊断细分（FIX2-PLAN T1.4）", () => {
+  const mp3Bytes = new Uint8Array([0xff, 0xfb, 0x90, 0x00, 0x01]);
+  const htmlBytes = new TextEncoder().encode("<!DOCTYPE html><html>outer 404</html>");
+
+  it("HEAD 200 + 音频字节 → ok=true, kind=mp3（outer 假链被挡时的对照面）", async () => {
+    const config = defaultLivenessConfig(
+      makeFetch((_url, init) => new Response(init?.method === "GET" ? mp3Bytes : null, { status: 200 }))
+    );
+    const detail = await verifyUrlLiveDetailed("https://cdn.test/a.mp3", makeFetch(() => new Response(null)), config);
+    expect(detail.ok).toBe(true);
+    expect(detail.headStatusOk).toBe(true);
+    expect(detail.kind).toBe("mp3");
+  });
+
+  it("HEAD 200 + HTML 字节 → ok=false, probeOk=true, kind=null（状态可用但非音频）", async () => {
+    const config = defaultLivenessConfig(
+      makeFetch((_url, init) => new Response(init?.method === "GET" ? htmlBytes : null, { status: 200 }))
+    );
+    const detail = await verifyUrlLiveDetailed("https://cdn.test/outer", makeFetch(() => new Response(null)), config);
+    expect(detail.ok).toBe(false);
+    expect(detail.headStatusOk).toBe(true);
+    expect(detail.probeStatusOk).toBe(true);
+    expect(detail.kind).toBeNull();
+  });
+
+  it("HEAD 5xx + Range 5xx → ok=false, probeOk=false（状态不可用）", async () => {
+    const config = defaultLivenessConfig(
+      makeFetch(() => new Response(null, { status: 502 }))
+    );
+    const detail = await verifyUrlLiveDetailed("https://cdn.test/dead", makeFetch(() => new Response(null)), config);
+    expect(detail.ok).toBe(false);
+    expect(detail.headStatusOk).toBe(false);
+    expect(detail.probeStatusOk).toBe(false);
+    expect(detail.kind).toBeNull();
+  });
+
+  it("非法 URL → ok=false 且三级均未执行", async () => {
+    const detail = await verifyUrlLiveDetailed("not a url", makeFetch(() => new Response(null)));
+    expect(detail).toEqual({ ok: false, headStatusOk: null, probeStatusOk: null, kind: null });
   });
 });
 
@@ -416,6 +459,64 @@ describe("P1 验活日志（区分状态通过与魔数拒绝）", () => {
       log: (m) => logs.push(String(m)),
     });
     expect(url).toBeNull();
-    expect(logs.some((l) => l.includes("验活失败") && l.includes("非音频文件"))).toBe(true);
+    // 200 HTML → 状态可用但魔数未识别（headOk/probeOk 与 kind 一并输出）
+    const failLine = logs.find((l) => l.includes("验活失败"));
+    expect(failLine).toBeTruthy();
+    expect(failLine).toContain("kind=未识别");
+    expect(failLine).toContain("probeOk=true");
+  });
+});
+
+// ============ FIX2-PLAN P0：诊断细分（后端结果样本 + 验活三级结果） ============
+
+describe("P0 诊断（FIX2-PLAN）：结果样本与验活细分", () => {
+  it("统计行含结果样本（host=状态码/timeout/error），验活通过行含 kind", async () => {
+    const logs: string[] = [];
+    const mp3Bytes = new Uint8Array([0xff, 0xfb, 0x90, 0x00, 0x01]);
+    let calls = 0;
+    const fetchImpl = makeFetch(() => {
+      calls += 1;
+      return new Response(mp3Bytes, { status: 200 });
+    });
+    const url = await fetchLxUrl({
+      platform: "wy",
+      musicInfo: { id: "186016" },
+      quality: "320k",
+      env: {},
+      fetchImpl,
+      log: (m) => logs.push(String(m)),
+    });
+    expect(url).toBeTruthy();
+    const statsLine = logs.find((l) => l.includes("[LX] 后端请求统计"));
+    expect(statsLine).toContain("结果样本 [");
+    expect(statsLine).toMatch(/结果样本 \[[^\]]+=200/);
+    const passLine = logs.find((l) => l.includes("验活通过"));
+    expect(passLine).toContain("kind=mp3");
+  });
+
+  it("全超时场景：结果样本全为 timeout（区分假说 A 与验活失败）", async () => {
+    const logs: string[] = [];
+    // 模拟真实 fetch：收到 abort 信号后以 AbortError 拒绝
+    const fetchImpl = makeFetch((_url, init) => {
+      const signal = init?.signal as AbortSignal | undefined;
+      if (!signal) return new Promise<Response>(() => {});
+      return new Promise<Response>((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new Error("The operation was aborted")));
+      });
+    });
+    const url = await fetchLxUrl({
+      platform: "wy",
+      musicInfo: { id: "186016" },
+      quality: "320k",
+      env: { LX_TOTAL_TIMEOUT_MS: "600", LX_BACKEND_TIMEOUT_MS: "150" },
+      fetchImpl,
+      log: (m) => logs.push(String(m)),
+    });
+    expect(url).toBeNull();
+    const statsLine = logs.find((l) => l.includes("[LX] 后端请求统计"));
+    expect(statsLine).toBeTruthy();
+    expect(statsLine).toContain("=timeout");
+    // 链尾"长青直链"类后端不经 lx.request 直接构造 URL（预算 fail-fast 拦不住），由验活兜底拦截
+    expect(logs.some((l) => l.includes("验活失败") || l.includes("未在预算"))).toBe(true);
   });
 });

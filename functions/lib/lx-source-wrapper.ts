@@ -151,6 +151,8 @@ export interface LivenessConfig {
   rangeCheck: (url: string, timeoutMs: number) => Promise<boolean>;
   /** Level 3：读响应前几 KB 做音频魔数校验；缺省时验活只查 HTTP 状态（保持旧测试桩兼容） */
   byteCheck?: (url: string, timeoutMs: number) => Promise<boolean>;
+  /** Level 3 细分：返回识别出的音频格式（诊断用，与 byteCheck 共享探测缓存）；缺省时细分只有布尔 */
+  probeKind?: (url: string, timeoutMs: number) => Promise<AudioKind | null>;
 }
 
 export type AudioKind = "mp3" | "m4a" | "flac" | "ogg" | "wav";
@@ -282,10 +284,25 @@ export function defaultLivenessConfig(fetchImpl: typeof fetch): LivenessConfig {
       const result = await probe(url, timeoutMs);
       return result.statusOk && result.kind !== null;
     },
+    probeKind: async (url, timeoutMs) => {
+      const result = await probe(url, timeoutMs);
+      return result.statusOk ? result.kind : null;
+    },
   };
 }
 
-/** 三级验活编排：HEAD → Range → 音频魔数（FIX-PLAN 2.3 / PLAN.md 2.4.2） */
+/** 验活细分结果（FIX2-PLAN T1.4 诊断）：区分"状态不可用"与"状态可用但非音频"两类失败 */
+export interface LivenessDetail {
+  ok: boolean;
+  /** L1 HEAD 状态是否可用（null = 未执行） */
+  headStatusOk: boolean | null;
+  /** L2 Range GET 状态是否可用（null = 未执行） */
+  probeStatusOk: boolean | null;
+  /** L3 魔数识别结果（null = 未执行或未识别，含 HTML/JSON/空体） */
+  kind: AudioKind | null;
+}
+
+/** 三级验活编排：HEAD → Range → 音频魔数（FIX2-PLAN 2.3 / PLAN.md 2.4.2） */
 export async function verifyUrlLive(
   url: string,
   fetchImpl: typeof fetch,
@@ -322,6 +339,41 @@ export async function verifyUrlLive(
   return config.byteCheck(url, timeoutMs);
 }
 
+/**
+ * 带细分结果的验活（FIX2-PLAN T1.4）：仅当 config.byteCheck 存在时给出 L1/L2/L3 明细，
+ * 用于区分"状态不可用"（后端不可达/限流）与"状态可用但非音频"（outer 假活链被正确拦截）。
+ * 编排与 verifyUrlLive 一致：HEAD 失败才走 L2 GET 兜底；终判必须落在字节魔数上。
+ */
+export async function verifyUrlLiveDetailed(
+  url: string,
+  fetchImpl: typeof fetch,
+  config: LivenessConfig = defaultLivenessConfig(fetchImpl),
+  timeoutMs = VERIFY_TIMEOUT_MS
+): Promise<LivenessDetail> {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return { ok: false, headStatusOk: null, probeStatusOk: null, kind: null };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, headStatusOk: null, probeStatusOk: null, kind: null };
+  }
+  if (!config.byteCheck) {
+    const ok = await verifyUrlLive(url, fetchImpl, config, timeoutMs);
+    return { ok, headStatusOk: null, probeStatusOk: null, kind: null };
+  }
+
+  const headStatusOk = await config.quickHead(url, timeoutMs);
+  const probeStatusOk = await config.rangeCheck(url, timeoutMs);
+  if (!probeStatusOk) {
+    return { ok: false, headStatusOk, probeStatusOk, kind: null };
+  }
+  const byteOk = await config.byteCheck(url, timeoutMs);
+  const kindLabel = config.probeKind ? await config.probeKind(url, timeoutMs) : null;
+  return { ok: byteOk, headStatusOk, probeStatusOk, kind: byteOk ? kindLabel : null };
+}
+
 export interface FetchLxUrlParams {
   sourceKey?: string;
   platform: string;
@@ -342,10 +394,16 @@ export async function fetchLxUrl(params: FetchLxUrlParams): Promise<string | nul
   const log = params.log || (() => {});
   const sourceKey = params.sourceKey || DEFAULT_LX_SOURCE;
 
+  const startedAt = Date.now();
+  const loadStartedAt = startedAt;
   const loadResult = await loadLxSource(sourceKey, params.env, params.fetchImpl, log);
   if (!loadResult) {
+    log(`[LX] 源加载失败 (source=${sourceKey}, 耗时 ${Date.now() - loadStartedAt}ms)`);
     return null;
   }
+  log(
+    `[LX] 源加载成功 (source=${sourceKey}, 耗时 ${Date.now() - loadStartedAt}ms, 平台: ${loadResult.initedPlatforms.join(",")})`
+  );
 
   const budgetMs = readNumberEnv(params.env, "LX_TOTAL_TIMEOUT_MS", TOTAL_TIMEOUT_MS);
 
@@ -367,7 +425,7 @@ export async function fetchLxUrl(params: FetchLxUrlParams): Promise<string | nul
   const deadlineGuard = new Promise<null>((resolve) => setTimeout(() => resolve(null), budgetMs + 1500));
   const url = await Promise.race([handlerCall, deadlineGuard]);
   log(
-    `[LX] 后端请求统计 (platform=${params.platform}): 共 ${shim.requestCount} 次, 失败 ${shim.failedRequestCount} 次, 并发峰值 ${shim.maxInFlightRequests}`
+    `[LX] 后端请求统计 (platform=${params.platform}): 共 ${shim.requestCount} 次, 失败 ${shim.failedRequestCount} 次, 并发峰值 ${shim.maxInFlightRequests}, 结果样本 [${shim.recentRequestOutcomes.join(",")}]`
   );
   if (!url) {
     log(`[LX] 未在预算 ${budgetMs}ms 内取得链接 (platform=${params.platform})`);
@@ -375,12 +433,20 @@ export async function fetchLxUrl(params: FetchLxUrlParams): Promise<string | nul
   }
 
   const liveness = params.verify || defaultLivenessConfig(params.fetchImpl);
-  const live = await verifyUrlLive(url, params.fetchImpl, liveness);
-  if (!live) {
-    log(`[LX] 验活失败: 非音频文件（HTTP 状态可用但魔数未识别），降级: ${url.slice(0, 140)}`);
+  const detail = await verifyUrlLiveDetailed(url, params.fetchImpl, liveness);
+  if (!detail.ok) {
+    log(
+      `[LX] 验活失败: headOk=${fmtBool(detail.headStatusOk)}, probeOk=${fmtBool(detail.probeStatusOk)}, kind=${detail.kind ?? "未识别"}（音频魔数校验拒绝），降级: ${url.slice(0, 140)}`
+    );
     return null;
   }
 
-  log(`[LX] 验活通过: ${url.slice(0, 140)}`);
+  log(
+    `[LX] 验活通过: kind=${detail.kind ?? "未知"}, headOk=${fmtBool(detail.headStatusOk)}, probeOk=${fmtBool(detail.probeStatusOk)}, 总耗时 ${Date.now() - startedAt}ms: ${url.slice(0, 140)}`
+  );
   return url;
+}
+
+function fmtBool(value: boolean | null): string {
+  return value === null ? "-" : value ? "true" : "false";
 }

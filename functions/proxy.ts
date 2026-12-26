@@ -4,6 +4,7 @@ import {
   DEFAULT_LX_SOURCE,
 } from "./lib/lx-source-wrapper";
 import { mapGdToLxMusicInfo, mapQualityToLx } from "./lib/song-id-mapper";
+import { createDiagCollector, compactDiagLines, type DiagLog } from "./lib/diag";
 import {
   kuwoRsSearch,
   neteaseLyric,
@@ -112,7 +113,9 @@ function buildJsonResponse(data: unknown, types: string, source?: string, extraH
     "Access-Control-Allow-Origin": "*",
     ...extraHeaders,
   });
-  return new Response(JSON.stringify(data), { status: 200, headers });
+  const body = JSON.stringify(data);
+  headers.set("content-length", String(new TextEncoder().encode(body).length));
+  return new Response(body, { status: 200, headers });
 }
 
 function buildUpstreamHeaders(request: Request, extra: Record<string, string> = {}): Headers {
@@ -152,11 +155,22 @@ function logDebug(...args: unknown[]): void {
 }
 
 // ============ LX 源（落雪）播放链接接管（PLAN.md 3.2.1 / 2.4） ============
+//
+// FIX2-PLAN P0 诊断：diagLines 收集本次取链的 [LX] 全部诊断行（console 与响应 diag 双通道），
+// 取链响应注入 X-Lx-Diag-Included: 1 + body.diag（前端只读 url 字段，不受影响），
+// 用于在预览环境区分假说 A（Worker 出口被限流）/ B（源未启用/加载失败）/ C（映射或验活失败）。
 
-async function proxyUrlViaLxSource(url: URL, env: unknown): Promise<Response | null> {
+async function proxyUrlViaLxSource(
+  url: URL,
+  env: unknown,
+  diagLines: string[]
+): Promise<Response | null> {
+  const diag: DiagLog = createDiagCollector(diagLines, logDebug);
   const id = url.searchParams.get("id") || "";
   const gdSource = (url.searchParams.get("source") || "netease").trim();
   const br = url.searchParams.get("br") || "320";
+
+  diag(`[LX] 取链开始 id=${id} source=${gdSource} br=${br}`);
 
   if (!id) {
     return null;
@@ -165,15 +179,15 @@ async function proxyUrlViaLxSource(url: URL, env: unknown): Promise<Response | n
   // GD 结果 → LX musicInfo（joox/bilibili/未知源返回 null，直接降级 GD）
   const musicInfo = mapGdToLxMusicInfo({ id, name: "", artist: "", source: gdSource });
   if (!musicInfo) {
-    logDebug(`[LX] 跳过：平台 ${gdSource} 无对应 LX 源，降级 GD`);
+    diag(`[LX] 跳过：平台 ${gdSource} 无对应 LX 源，降级 GD`);
     return null;
   }
   if (musicInfo.platform === "kw") {
-    logDebug(`[LX] kuwo 映射: ${gdSource} id=${id} → platform=kw rid=${musicInfo.id}`);
+    diag(`[LX] kuwo 映射: ${gdSource} id=${id} → platform=kw rid=${musicInfo.id}`);
   }
   const lxQuality = mapQualityToLx(br);
 
-  logDebug(`[LX] 尝试获取播放链接 (platform=${musicInfo.platform}, quality=${lxQuality}, id=${id})`);
+  diag(`[LX] 尝试获取播放链接 (platform=${musicInfo.platform}, quality=${lxQuality}, id=${id})`);
 
   const liveUrl = await fetchLxUrl({
     sourceKey: DEFAULT_LX_SOURCE,
@@ -182,21 +196,27 @@ async function proxyUrlViaLxSource(url: URL, env: unknown): Promise<Response | n
     quality: lxQuality,
     env,
     fetchImpl: fetch.bind(globalThis),
-    log: logDebug,
+    log: diag,
   });
 
   if (!liveUrl) {
-    logDebug("[LX] 源未取得可用链接，降级 GD");
+    diag("[LX] 源未取得可用链接，降级 GD");
     return null;
   }
 
-  logDebug(`[LX] 成功获取播放链接: ${liveUrl.slice(0, 140)}`);
-  // LX 链接缓存 30 分钟（PLAN.md 3.2.1：比 GD 的 10 分钟更长）
+  diag(`[LX] 成功获取播放链接: ${liveUrl.slice(0, 140)}`);
+  // LX 链接缓存 30 分钟（PLAN.md 3.2.1：比 GD 的 10 分钟更长）；
+  // 成功响应同样带回 diag（后端统计/验活细分），供预览实测确认取链路径
+  const diagPayload = compactDiagLines(diagLines);
   return buildJsonResponse(
-    { url: liveUrl },
+    { url: liveUrl, diag: diagPayload },
     "url",
     gdSource,
-    { "X-Source": "lx", "Cache-Control": "public, max-age=1800, s-maxage=1800" }
+    {
+      "X-Source": "lx",
+      "X-Lx-Diag-Included": "1",
+      "Cache-Control": "public, max-age=1800, s-maxage=1800",
+    }
   );
 }
 
@@ -325,15 +345,23 @@ async function proxyApiRequest(url: URL, request: Request, env: unknown): Promis
     return jsonError(400, "missing_types");
   }
 
-  // === 新增：types=url 时优先尝试 LX 源（失败/未启用时无缝降级 GD） ===
-  if (types === "url" && isLxEnabled(env)) {
-    try {
-      const lxResponse = await proxyUrlViaLxSource(url, env);
-      if (lxResponse) {
-        return lxResponse;
+  // === 取链诊断：types=url 时收集 [LX] 诊断行，LX 失败后随 GD/网易响应带回 ===
+  const diagLines: string[] = [];
+  if (types === "url") {
+    if (isLxEnabled(env)) {
+      try {
+        const lxResponse = await proxyUrlViaLxSource(url, env, diagLines);
+        if (lxResponse) {
+          return lxResponse;
+        }
+      } catch (error) {
+        diagLines.push(
+          `[LX] 取链异常: ${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`
+        );
+        logDebug("[Proxy] LX 源异常，降级 GD:", error);
       }
-    } catch (error) {
-      logDebug("[Proxy] LX 源异常，降级 GD:", error);
+    } else {
+      diagLines.push("[LX] 已被环境变量禁用 (LX_ENABLE/LX_SOURCE)");
     }
   }
   // === LX 逻辑结束 ===
@@ -347,7 +375,8 @@ async function proxyApiRequest(url: URL, request: Request, env: unknown): Promis
 
   if (!upstream) {
     // GD 网络层不可达 → 搜索/歌词/封面/榜单/URL 走网易替代
-    return proxyApiViaNeteaseFallback(types, url);
+    const response = await proxyApiViaNeteaseFallback(types, url);
+    return await withDiag(response, types, diagLines);
   }
 
   const source = apiUrl.searchParams.get("source") || "";
@@ -356,30 +385,74 @@ async function proxyApiRequest(url: URL, request: Request, env: unknown): Promis
   if (upstream.status === 429) {
     const retryAfter = upstream.headers.get("retry-after") || "";
     headers.set("Cache-Control", "no-store");
-    return new Response(
+    const rateLimited = new Response(
       JSON.stringify({
         error: "rate_limited",
         retryAfter: retryAfter ? Number(retryAfter) || retryAfter : null,
       }),
       { status: 429, headers }
     );
+    return await withDiag(rateLimited, types, diagLines);
   }
 
   if (upstream.status >= 500) {
     // GD 521/5xx → 同样走网易替代；替代也失败时保持原有 502 行为
     const fallbackResponse = await proxyApiViaNeteaseFallback(types, url);
     if (fallbackResponse.status === 200) {
-      return fallbackResponse;
+      return await withDiag(fallbackResponse, types, diagLines);
     }
-    return new Response(JSON.stringify({ error: "upstream_unavailable" }), {
-      status: 502,
-      headers,
-    });
+    return await withDiag(
+      new Response(JSON.stringify({ error: "upstream_unavailable" }), {
+        status: 502,
+        headers,
+      }),
+      types,
+      diagLines
+    );
   }
 
-  return new Response(upstream.body, {
-    status: upstream.status,
-    statusText: upstream.statusText,
+  return await withDiag(
+    new Response(upstream.body, {
+      status: upstream.status,
+      statusText: upstream.statusText,
+      headers,
+    }),
+    types,
+    diagLines
+  );
+}
+
+/** types=url 响应注入诊断（FIX2-PLAN P0）：不改变原状态码与既有字段 */
+async function withDiag(response: Response, types: string, diagLines: string[]): Promise<Response> {
+  if (types !== "url" || diagLines.length === 0) {
+    return response;
+  }
+  const contentType = response.headers.get("content-type") || "";
+  if (!contentType.includes("application/json")) {
+    return response;
+  }
+  return attachDiagToResponse(response, diagLines);
+}
+
+/**
+ * 把 diag 行写回 JSON 响应体（body.diag）。
+ * 无 content-length（流式 body）时先整体读出再重组——取链响应均为小 JSON，开销可忽略。
+ */
+async function attachDiagToResponse(response: Response, diagLines: string[]): Promise<Response> {
+  let payload: Record<string, unknown> = {};
+  try {
+    payload = (await response.json()) as Record<string, unknown>;
+  } catch {
+    return response;
+  }
+  payload.diag = compactDiagLines(diagLines);
+  const headers = new Headers(response.headers);
+  headers.set("X-Lx-Diag-Included", "1");
+  headers.set("content-length", String(new TextEncoder().encode(JSON.stringify(payload)).length));
+  headers.delete("content-encoding");
+  return new Response(JSON.stringify(payload), {
+    status: response.status,
+    statusText: response.statusText,
     headers,
   });
 }

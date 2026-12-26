@@ -229,6 +229,47 @@ describe("请求统计与后端日志（FIX-PLAN P0 观测）", () => {
   });
 });
 
+describe("recentRequestOutcomes 结果样本（FIX2-PLAN P0 诊断）", () => {
+  it("2xx 记录 host=状态码，非 2xx 记录状态码，网络错误记录 error，超时记录 timeout", async () => {
+    const fetchImpl = vi.fn(async (url: string | URL | Request) => {
+      const u = String(url);
+      if (u.includes("ok")) return jsonResponse({ ok: 1 });
+      if (u.includes("bad")) return new Response("err", { status: 403 });
+      if (u.includes("dead")) throw new Error("connection refused");
+      throw new Error("The operation was aborted");
+    });
+    const shim = createLxShim(fetchImpl as unknown as typeof fetch);
+    shim.on(EVENT_NAMES.request, async () => {
+      await shim.request("http://a.test/ok", {}, () => {});
+      await shim.request("http://b.test/bad", {}, () => {}).catch(() => {});
+      await shim.request("http://c.test/dead", {}, () => {}).catch(() => {});
+      await shim.request("http://d.test/slow", { timeout: 50 }, () => {}).catch(() => {});
+      return "http://example.test/song.mp3";
+    });
+    shim.resetRequestStats();
+    await shim.handleMusicUrlRequest("wy", {}, "320k");
+    expect(shim.recentRequestOutcomes).toEqual([
+      "a.test=200",
+      "b.test=403",
+      "c.test=error",
+      "d.test=timeout",
+    ]);
+  });
+
+  it("resetRequestStats 同时清空结果样本", async () => {
+    const shim = createLxShim(async () => jsonResponse({}));
+    shim.on(EVENT_NAMES.request, async () => {
+      await shim.request("http://a.test/ok", {}, () => {});
+      return "http://example.test/song.mp3";
+    });
+    shim.resetRequestStats();
+    await shim.handleMusicUrlRequest("wy", {}, "320k");
+    expect(shim.recentRequestOutcomes.length).toBe(1);
+    shim.resetRequestStats();
+    expect(shim.recentRequestOutcomes).toEqual([]);
+  });
+});
+
 describe("LxShim.utils", () => {
   it("utils.crypto.md5 暴露给沙箱 api", () => {
     const shim = new LxShim(async () => jsonResponse({}));

@@ -78,6 +78,8 @@ export class LxShim {
   private _failedRequestCount = 0;
   private _inFlightRequests = 0;
   private _maxInFlightRequests = 0;
+  /** 最近后端请求结果滚动记录（诊断用，每请求一条，保留最近 30 条） */
+  private _recentRequestOutcomes: string[] = [];
 
   /** 本次 handleMusicUrlRequest 调用发出的请求数 */
   get requestCount(): number {
@@ -94,12 +96,22 @@ export class LxShim {
     return this._maxInFlightRequests;
   }
 
+  /**
+   * 最近后端请求结果滚动记录（FIX2-PLAN T1.3 诊断）：
+   * 形如 "host=200"、"host=timeout"、"host=403"。区分"全部超时/4xx"（假说 A：
+   * Worker 出口被限流/拒绝）与"有 2xx 但终判失败"（假说 C：验活/映射）。
+   */
+  get recentRequestOutcomes(): string[] {
+    return [...this._recentRequestOutcomes];
+  }
+
   /** 重置统计（每次 handleMusicUrlRequest 前由 wrapper 调用） */
   resetRequestStats(): void {
     this._requestCount = 0;
     this._failedRequestCount = 0;
     this._inFlightRequests = 0;
     this._maxInFlightRequests = 0;
+    this._recentRequestOutcomes = [];
   }
 
   constructor(
@@ -222,6 +234,10 @@ export class LxShim {
       if (!ok) {
         this._failedRequestCount += 1;
       }
+      this._recentRequestOutcomes.push(`${host}=${response.status}`);
+      if (this._recentRequestOutcomes.length > 30) {
+        this._recentRequestOutcomes.shift();
+      }
       this.log(`[LX] 后端请求 ${host} ${ok ? "✓" : "✗"} HTTP ${response.status} ${durationMs}ms`);
 
       const responseHeaders: Record<string, string> = {};
@@ -238,10 +254,13 @@ export class LxShim {
       this._failedRequestCount += 1;
       const durationMs = Date.now() - startedAt;
       const message = error instanceof Error ? error.message : String(error);
+      const timedOut = message.includes("abort") || message.includes("Abort");
+      this._recentRequestOutcomes.push(`${host}=${timedOut ? "timeout" : "error"}`);
+      if (this._recentRequestOutcomes.length > 30) {
+        this._recentRequestOutcomes.shift();
+      }
       this.log(
-        `[LX] 后端请求 ${host} ✗ ${durationMs}ms (${
-          message.includes("abort") || message.includes("Abort") ? "timeout" : message
-        })`
+        `[LX] 后端请求 ${host} ✗ ${durationMs}ms (${timedOut ? "timeout" : message})`
       );
       throw error instanceof Error ? error : new Error(String(error));
     } finally {

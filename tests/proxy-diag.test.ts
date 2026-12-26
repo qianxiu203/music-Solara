@@ -1,0 +1,104 @@
+/**
+ * proxy 层取链诊断注入测试（FIX2-PLAN P0）：
+ * types=url 响应必须带回 diag 行，能在预览环境区分假说 A/B/C。
+ */
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { onRequest } from "../functions/proxy";
+
+const OUTER_URL = "https://music.163.com/song/media/outer/url?id=186016";
+
+function stubFetch(routes: Array<{ match: RegExp; respond: () => Promise<Response> | Response }>): void {
+  const impl = (input: string | URL | Request): Promise<Response> => {
+    const url = String(input);
+    for (const route of routes) {
+      if (route.match.test(url)) {
+        return Promise.resolve(route.respond());
+      }
+    }
+    return Promise.reject(new Error(`no route for ${url}`));
+  };
+  vi.stubGlobal("fetch", impl);
+}
+
+function makeRequest(query: string): Request {
+  return new Request(`https://preview.test/proxy?${query}`);
+}
+
+async function readJson(response: Response): Promise<Record<string, unknown>> {
+  return (await response.json()) as Record<string, unknown>;
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("types=url 诊断注入（假说区分）", () => {
+  it("LX 被禁用 + GD 不可达 + 网易兜底可用 → 响应带 diag 标记禁用原因（假说 B 通道）", async () => {
+    stubFetch([
+      { match: /gdstudio\.xyz/, respond: () => Promise.reject(new Error("network down")) },
+      {
+        match: /song\/detail/,
+        respond: () => new Response(JSON.stringify({ songs: [{ id: 186016 }] }), { status: 200 }),
+      },
+    ]);
+    const response = await onRequest({
+      request: makeRequest("types=url&source=netease&id=186016&br=320"),
+      env: { LX_ENABLE: "false" },
+    });
+    expect(response.status).toBe(200);
+    const data = await readJson(response);
+    expect(data.url).toBe(OUTER_URL);
+    const diag = data.diag as string[];
+    expect(Array.isArray(diag)).toBe(true);
+    expect(diag.some((line) => line.includes("[LX] 已被环境变量禁用"))).toBe(true);
+    expect(response.headers.get("X-Lx-Diag-Included")).toBe("1");
+  });
+
+  it("LX 启用但后端全失败 + GD 不可达 + 网易兜底失败 → 502 带 LX 加载成功与后端统计 diag", async () => {
+    stubFetch([
+      // 所有后端/上游请求一律网络失败：LX 请求、GD、网易 detail 全挂
+      { match: /.*/, respond: () => Promise.reject(new Error("connection refused")) },
+    ]);
+    const response = await onRequest({
+      request: makeRequest("types=url&source=netease&id=186016&br=320"),
+      env: {},
+    });
+    expect(response.status).toBe(502);
+    const data = await readJson(response);
+    expect(data.error).toBe("upstream_unavailable");
+    const diag = data.diag as string[];
+    expect(diag.some((line) => line.includes("[LX] 源加载成功"))).toBe(true);
+    expect(diag.some((line) => line.includes("[LX] 源未取得可用链接"))).toBe(true);
+    expect(diag.some((line) => line.includes("[LX] 后端请求统计"))).toBe(true);
+  });
+
+  it("search 类型不注入 diag（诊断只挂取链响应）", async () => {
+    stubFetch([
+      { match: /gdstudio\.xyz/, respond: () => Promise.reject(new Error("network down")) },
+      {
+        match: /i-meto\.com/,
+        respond: () =>
+          new Response(
+            JSON.stringify([
+              {
+                title: "晴天",
+                author: "周杰伦",
+                url: "https://api.i-meto.com/meting/api?server=netease&type=url&id=186016",
+                pic: "https://api.i-meto.com/meting/api?server=netease&type=pic&id=186016",
+                lrc: "https://api.i-meto.com/meting/api?server=netease&type=lrc&id=186016",
+              },
+            ]),
+            { status: 200 }
+          ),
+      },
+    ]);
+    const response = await onRequest({
+      request: makeRequest("types=search&source=netease&name=qingtian"),
+      env: { LX_ENABLE: "false" },
+    });
+    expect(response.status).toBe(200);
+    const data = await readJson(response);
+    expect(Array.isArray(data)).toBe(true);
+    expect(response.headers.get("X-Lx-Diag-Included")).toBeNull();
+  });
+});
