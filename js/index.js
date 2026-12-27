@@ -781,12 +781,13 @@ const savedCurrentPlaylist = (() => {
 const API = {
     baseUrl: "/proxy",
 
-    fetchJson: async (url) => {
+    fetchJson: async (url, signal = null) => {
         try {
             const response = await fetch(url, {
                 headers: {
                     "Accept": "application/json",
                 },
+                signal,
             });
 
             if (!response.ok) {
@@ -806,7 +807,7 @@ const API = {
         }
     },
 
-    search: async (keyword, source = "netease", count = 20, page = 1) => {
+    search: async (keyword, source = "netease", count = 20, page = 1, signal = null) => {
         const params = new URLSearchParams({
             types: "search",
             source,
@@ -818,7 +819,7 @@ const API = {
 
         try {
             debugLog(`API请求: ${url}`);
-            const data = await API.fetchJson(url);
+            const data = await API.fetchJson(url, signal);
             debugLog(`API响应: ${JSON.stringify(data).substring(0, 200)}...`);
 
             if (!Array.isArray(data)) throw new Error("搜索结果格式错误");
@@ -2934,6 +2935,15 @@ if (!("mediaSession" in navigator)) {
     dom.audioPlayer.addEventListener("ended", autoPlayNext);
 }
 
+// 搜索防抖：避免频繁请求上游 API
+let searchDebounceTimer = null;
+let isComposing = false; // IME 组字进行中
+let searchAbortController = null;
+let lastSearchQuery = "";
+let consecutiveErrors = 0; // 连续 429 次数，用于退避
+const SEARCH_DEBOUNCE_DELAY = 500;
+const SEARCH_MIN_LENGTH = 2;
+
 function setupInteractions() {
     function ensureQualityMenuPortal() {
         if (!dom.playerQualityMenu || !document.body || !isMobileView) {
@@ -3390,19 +3400,56 @@ function setupInteractions() {
         }
     });
 
-    // 搜索防抖：避免频繁请求上游 API
-    let searchDebounceTimer = null;
-    const SEARCH_DEBOUNCE_DELAY = 400;
-
-    dom.searchInput.addEventListener("input", () => {
-        const query = dom.searchInput.value.trim();
+    // 搜索防抖与请求取消状态（声明在文件顶层，performSearch 也要访问）
+    dom.searchInput.addEventListener("compositionstart", () => {
+        isComposing = true;
         if (searchDebounceTimer) {
             clearTimeout(searchDebounceTimer);
             searchDebounceTimer = null;
         }
-        if (!query) {
+        debugLog("输入法组字开始，暂停搜索");
+    });
+
+    dom.searchInput.addEventListener("compositionend", () => {
+        isComposing = false;
+        debugLog("输入法组字结束，检查是否需要搜索");
+        const query = dom.searchInput.value.trim();
+        if (query.length >= SEARCH_MIN_LENGTH) {
+            if (searchDebounceTimer) {
+                clearTimeout(searchDebounceTimer);
+            }
+            searchDebounceTimer = setTimeout(() => {
+                searchDebounceTimer = null;
+                performSearch(true);
+            }, 100); // 组字完成后只需短延迟
+        }
+    });
+
+    dom.searchInput.addEventListener("input", () => {
+        // 组字进行中不处理，由 compositionend 触发搜索
+        if (isComposing) {
             return;
         }
+
+        const query = dom.searchInput.value.trim();
+
+        if (searchDebounceTimer) {
+            clearTimeout(searchDebounceTimer);
+            searchDebounceTimer = null;
+        }
+
+        // 字符数不足，不搜索
+        if (query.length < SEARCH_MIN_LENGTH) {
+            debugLog(`搜索词过短 (${query.length} < ${SEARCH_MIN_LENGTH}), 跳过搜索`);
+            return;
+        }
+
+        // 相同查询不重复触发
+        if (query === lastSearchQuery && state.isSearchMode) {
+            debugLog(`相同查询词 "${query}", 跳过重复搜索`);
+            return;
+        }
+
         searchDebounceTimer = setTimeout(() => {
             searchDebounceTimer = null;
             performSearch(true);
@@ -3635,6 +3682,19 @@ async function performSearch(isLiveSearch = false) {
         return;
     }
 
+    if (query.length < SEARCH_MIN_LENGTH) {
+        showNotification(`搜索词至少需要 ${SEARCH_MIN_LENGTH} 个字符`, "error");
+        return;
+    }
+
+    // 取消上一个在途请求，避免旧结果覆盖新结果
+    if (searchAbortController) {
+        searchAbortController.abort();
+        debugLog("已取消上一个搜索请求");
+    }
+    searchAbortController = new AbortController();
+    const signal = searchAbortController.signal;
+
     if (state.sourceMenuOpen) {
         closeSourceMenu();
     }
@@ -3673,9 +3733,15 @@ async function performSearch(isLiveSearch = false) {
         showSearchResults();
         debugLog("已切换到搜索模式");
 
-        // 执行搜索
-        const results = await API.search(query, source, 20, state.searchPage);
+        // 执行搜索（传递 AbortSignal）
+        const results = await API.search(query, source, 20, state.searchPage, signal);
         debugLog(`API返回结果数量: ${results.length}`);
+
+        // 请求已被更新的搜索中止，丢弃结果
+        if (signal.aborted) {
+            debugLog("搜索请求已被中止");
+            return;
+        }
 
         if (state.searchPage === 1) {
             state.searchResults = results;
@@ -3684,6 +3750,7 @@ async function performSearch(isLiveSearch = false) {
         }
 
         state.hasMoreResults = results.length === 20;
+        lastSearchQuery = query;
 
         // 显示搜索结果
         displaySearchResults(results, {
@@ -3692,6 +3759,7 @@ async function performSearch(isLiveSearch = false) {
         });
         persistLastSearchState();
         debugLog(`搜索完成: 总共显示 ${state.searchResults.length} 个结果`);
+        consecutiveErrors = 0;
 
         // 如果没有结果，显示提示
         if (state.searchResults.length === 0) {
@@ -3699,9 +3767,22 @@ async function performSearch(isLiveSearch = false) {
         }
 
     } catch (error) {
+        // 忽略被中止的请求
+        if (error?.name === "AbortError") {
+            debugLog("搜索请求被中止");
+            return;
+        }
+
         console.error("搜索失败:", error);
-        const message = error && error.message && /429|rate|limit|频繁/i.test(error.message)
-            ? "请求过于频繁，请稍后再试"
+        const is429 = error && error.message && /429|rate|limit|频繁/i.test(error.message);
+        if (is429) {
+            consecutiveErrors++;
+            const backoffMultiplier = Math.min(consecutiveErrors, 3); // 最多延长 3 倍
+            const extendedDelay = SEARCH_DEBOUNCE_DELAY * backoffMultiplier;
+            debugLog(`检测到 429 限流 (第 ${consecutiveErrors} 次)，下次 debounce 延长至 ${extendedDelay}ms`);
+        }
+        const message = is429
+            ? `请求过于频繁，请稍后再试 (${consecutiveErrors}次超限)`
             : "搜索失败，请稍后重试";
         showNotification(message, "error");
         hideSearchResults();
