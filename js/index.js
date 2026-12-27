@@ -2935,13 +2935,14 @@ if (!("mediaSession" in navigator)) {
     dom.audioPlayer.addEventListener("ended", autoPlayNext);
 }
 
-// 搜索防抖：避免频繁请求上游 API
-let searchDebounceTimer = null;
-let isComposing = false; // IME 组字进行中
+// 手动搜索：仅由搜索按钮点击与回车键触发，输入/组字/停顿均不自动搜索
+let isComposing = false; // IME 组字进行中，组字期间的回车不触发搜索
 let searchAbortController = null;
-let lastSearchQuery = "";
+let lastSearchQuery = ""; // 上一次成功搜索的 "音源:关键词" 标识，用于防重复
 let consecutiveErrors = 0; // 连续 429 次数，用于退避
-const SEARCH_DEBOUNCE_DELAY = 500;
+let searchCooldownUntil = 0; // 429 退避冷却截止时间戳
+const SEARCH_429_BACKOFF_MS = 500;
+const SEARCH_429_BACKOFF_MAX_MULTIPLIER = 3;
 const SEARCH_MIN_LENGTH = 2;
 
 function setupInteractions() {
@@ -3395,65 +3396,25 @@ function setupInteractions() {
         if (e.key === "Enter") {
             e.preventDefault();
             e.stopPropagation();
+            // IME 组字期间的回车通常用于确认候选词，不触发搜索
+            if (isComposing || e.isComposing || e.keyCode === 229) {
+                debugLog("输入法组字期间的回车，跳过搜索");
+                return;
+            }
             debugLog("搜索输入框回车键被按下");
             performSearch();
         }
     });
 
-    // 搜索防抖与请求取消状态（声明在文件顶层，performSearch 也要访问）
+    // 仅记录 IME 组字状态供回车判断；组字结束也不自动搜索，等用户手动触发
     dom.searchInput.addEventListener("compositionstart", () => {
         isComposing = true;
-        if (searchDebounceTimer) {
-            clearTimeout(searchDebounceTimer);
-            searchDebounceTimer = null;
-        }
-        debugLog("输入法组字开始，暂停搜索");
+        debugLog("输入法组字开始，暂停回车搜索");
     });
 
     dom.searchInput.addEventListener("compositionend", () => {
         isComposing = false;
-        debugLog("输入法组字结束，检查是否需要搜索");
-        const query = dom.searchInput.value.trim();
-        if (query.length >= SEARCH_MIN_LENGTH) {
-            if (searchDebounceTimer) {
-                clearTimeout(searchDebounceTimer);
-            }
-            searchDebounceTimer = setTimeout(() => {
-                searchDebounceTimer = null;
-                performSearch(true);
-            }, 100); // 组字完成后只需短延迟
-        }
-    });
-
-    dom.searchInput.addEventListener("input", () => {
-        // 组字进行中不处理，由 compositionend 触发搜索
-        if (isComposing) {
-            return;
-        }
-
-        const query = dom.searchInput.value.trim();
-
-        if (searchDebounceTimer) {
-            clearTimeout(searchDebounceTimer);
-            searchDebounceTimer = null;
-        }
-
-        // 字符数不足，不搜索
-        if (query.length < SEARCH_MIN_LENGTH) {
-            debugLog(`搜索词过短 (${query.length} < ${SEARCH_MIN_LENGTH}), 跳过搜索`);
-            return;
-        }
-
-        // 相同查询不重复触发
-        if (query === lastSearchQuery && state.isSearchMode) {
-            debugLog(`相同查询词 "${query}", 跳过重复搜索`);
-            return;
-        }
-
-        searchDebounceTimer = setTimeout(() => {
-            searchDebounceTimer = null;
-            performSearch(true);
-        }, SEARCH_DEBOUNCE_DELAY);
+        debugLog("输入法组字结束，等待用户手动触发搜索");
     });
 
     updateImportSelectedButton();
@@ -3674,8 +3635,8 @@ function updateCurrentSongInfo(song, options = {}) {
     return Promise.resolve();
 }
 
-// 搜索功能 - 修复搜索下拉框显示问题
-async function performSearch(isLiveSearch = false) {
+// 搜索功能 - 仅由搜索按钮点击与回车键手动触发
+async function performSearch() {
     const query = dom.searchInput.value.trim();
     if (!query) {
         showNotification("请输入搜索关键词", "error");
@@ -3684,6 +3645,21 @@ async function performSearch(isLiveSearch = false) {
 
     if (query.length < SEARCH_MIN_LENGTH) {
         showNotification(`搜索词至少需要 ${SEARCH_MIN_LENGTH} 个字符`, "error");
+        return;
+    }
+
+    const source = normalizeSource(state.searchSource);
+
+    // 相同查询且结果仍在展示时不重复请求（切换音源后视为新搜索）
+    const searchKey = `${source}:${query}`;
+    if (searchKey === lastSearchQuery && state.isSearchMode) {
+        debugLog(`相同查询词 "${query}"，跳过重复搜索`);
+        return;
+    }
+
+    // 429 退避冷却期内不发起请求
+    if (Date.now() < searchCooldownUntil) {
+        showNotification(`请求过于频繁，请稍后再试 (${consecutiveErrors}次超限)`, "error");
         return;
     }
 
@@ -3699,30 +3675,24 @@ async function performSearch(isLiveSearch = false) {
         closeSourceMenu();
     }
 
-    const source = normalizeSource(state.searchSource);
     state.searchSource = source;
     safeSetLocalStorage("searchSource", source);
     updateSourceLabel();
     buildSourceMenu();
 
-    // 重置搜索状态
-    if (!isLiveSearch) {
-        state.searchPage = 1;
-        state.searchKeyword = query;
-        state.searchSource = source;
-        state.searchResults = [];
-        state.hasMoreResults = true;
-        state.renderedSearchCount = 0;
-        resetSelectedSearchResults();
-        const listContainer = dom.searchResultsList || dom.searchResults;
-        if (listContainer) {
-            listContainer.innerHTML = "";
-        }
-        debugLog(`开始新搜索: ${query}, 来源: ${source}`);
-    } else {
-        state.searchKeyword = query;
-        state.searchSource = source;
+    // 每次手动触发都是一次全新搜索，重置搜索状态
+    state.searchPage = 1;
+    state.searchKeyword = query;
+    state.searchSource = source;
+    state.searchResults = [];
+    state.hasMoreResults = true;
+    state.renderedSearchCount = 0;
+    resetSelectedSearchResults();
+    const listContainer = dom.searchResultsList || dom.searchResults;
+    if (listContainer) {
+        listContainer.innerHTML = "";
     }
+    debugLog(`开始新搜索: ${query}, 来源: ${source}`);
 
     try {
         // 禁用搜索按钮并显示加载状态
@@ -3750,7 +3720,7 @@ async function performSearch(isLiveSearch = false) {
         }
 
         state.hasMoreResults = results.length === 20;
-        lastSearchQuery = query;
+        lastSearchQuery = searchKey;
 
         // 显示搜索结果
         displaySearchResults(results, {
@@ -3760,6 +3730,7 @@ async function performSearch(isLiveSearch = false) {
         persistLastSearchState();
         debugLog(`搜索完成: 总共显示 ${state.searchResults.length} 个结果`);
         consecutiveErrors = 0;
+        searchCooldownUntil = 0;
 
         // 如果没有结果，显示提示
         if (state.searchResults.length === 0) {
@@ -3777,9 +3748,9 @@ async function performSearch(isLiveSearch = false) {
         const is429 = error && error.message && /429|rate|limit|频繁/i.test(error.message);
         if (is429) {
             consecutiveErrors++;
-            const backoffMultiplier = Math.min(consecutiveErrors, 3); // 最多延长 3 倍
-            const extendedDelay = SEARCH_DEBOUNCE_DELAY * backoffMultiplier;
-            debugLog(`检测到 429 限流 (第 ${consecutiveErrors} 次)，下次 debounce 延长至 ${extendedDelay}ms`);
+            const backoffMultiplier = Math.min(consecutiveErrors, SEARCH_429_BACKOFF_MAX_MULTIPLIER);
+            searchCooldownUntil = Date.now() + SEARCH_429_BACKOFF_MS * backoffMultiplier;
+            debugLog(`检测到 429 限流 (第 ${consecutiveErrors} 次)，退避冷却至 ${new Date(searchCooldownUntil).toISOString()}`);
         }
         const message = is429
             ? `请求过于频繁，请稍后再试 (${consecutiveErrors}次超限)`
