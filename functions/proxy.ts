@@ -16,8 +16,6 @@ import {
   neteaseSongUrl,
 } from "./lib/search-fallback";
 
-const API_BASE_URL = "https://music-api.gdstudio.xyz/api.php";
-
 const AUDIO_HOST_RULES: Array<{ pattern: RegExp; referer: string }> = [
   { pattern: /(^|\.)kuwo\.cn$/i, referer: "https://www.kuwo.cn/" },
   { pattern: /(^|\.)bilivideo\.com$/i, referer: "https://www.bilibili.com/" },
@@ -85,28 +83,6 @@ function pickCacheControl(types: string, source?: string): string {
   return "public, max-age=30, s-maxage=60";
 }
 
-function buildResponseHeaders(upstreamHeaders: Headers, types: string, source?: string): Headers {
-  const headers = new Headers();
-
-  for (const key of SAFE_RESPONSE_HEADERS) {
-    const value = upstreamHeaders.get(key);
-    if (value != null) {
-      headers.set(key, value);
-    }
-  }
-
-  if (!headers.has("cache-control")) {
-    headers.set("cache-control", pickCacheControl(types, source));
-  }
-  if (!headers.has("content-type")) {
-    headers.set("content-type", "application/json; charset=utf-8");
-  }
-
-  headers.set("Access-Control-Allow-Origin", "*");
-
-  return headers;
-}
-
 function buildJsonResponse(data: unknown, types: string, source?: string, extraHeaders: Record<string, string> = {}): Response {
   const headers = new Headers({
     "content-type": "application/json; charset=utf-8",
@@ -141,16 +117,6 @@ function buildUpstreamHeaders(request: Request, extra: Record<string, string> = 
   return headers;
 }
 
-function forwardSearchParams(source: URLSearchParams, target: URL, dropKeys: string[]): void {
-  const drop = new Set(dropKeys);
-  source.forEach((value, key) => {
-    if (drop.has(key)) {
-      return;
-    }
-    target.searchParams.set(key, value);
-  });
-}
-
 function logDebug(...args: unknown[]): void {
   console.log(...args);
 }
@@ -177,10 +143,10 @@ async function proxyUrlViaLxSource(
     return null;
   }
 
-  // GD 结果 → LX musicInfo（joox/bilibili/未知源返回 null，直接降级 GD）
+  // 搜索结果 → LX musicInfo（joox/bilibili/未知源返回 null，走网易兜底）
   const musicInfo = mapGdToLxMusicInfo({ id, name: "", artist: "", source: gdSource });
   if (!musicInfo) {
-    diag(`[LX] 跳过：平台 ${gdSource} 无对应 LX 源，降级 GD`);
+    diag(`[LX] 跳过：平台 ${gdSource} 无对应 LX 源，走网易兜底`);
     return null;
   }
   if (musicInfo.platform === "kw") {
@@ -201,12 +167,13 @@ async function proxyUrlViaLxSource(
   });
 
   if (!liveUrl) {
-    diag("[LX] 源未取得可用链接，降级 GD");
+    // NOGD：落雪链失败后由外层替代链走网易 outer 兜底（proxyUrlViaNetease，带字节验活）
+    diag("[LX] 源未取得可用链接，走网易兜底");
     return null;
   }
 
   diag(`[LX] 成功获取播放链接: ${liveUrl.slice(0, 140)}`);
-  // LX 链接缓存 30 分钟（PLAN.md 3.2.1：比 GD 的 10 分钟更长）；
+  // LX 链接缓存 30 分钟（PLAN.md 3.2.1）；
   // 成功响应同样带回 diag（后端统计/验活细分），供预览实测确认取链路径
   const diagPayload = compactDiagLines(diagLines);
   return buildJsonResponse(
@@ -276,7 +243,7 @@ async function proxyPicViaNetease(url: URL): Promise<Response | null> {
 
 /**
  * 酷我封面：pic_id 为 ALBUMID 时用 kuwo 官方专辑图接口（neteasePic 解析不了酷我 id）。
- * GD 正常时 pic_id 就是 ALBUMID；kuwoRsSearch 的映射保持一致。
+ * pic_id 与 ALBUMID 语义一致；kuwoRsSearch 的映射保持一致。
  */
 async function proxyPicViaKuwo(url: URL): Promise<Response | null> {
   const albumId = (url.searchParams.get("id") || "").trim();
@@ -290,7 +257,7 @@ async function proxyPicViaKuwo(url: URL): Promise<Response | null> {
       return buildJsonResponse({ url: target }, "pic", "kuwo");
     }
   } catch {
-    // 图床不可达时走 GD/netease 链
+    // 图床不可达时走 netease 封面链
   }
   return null;
 }
@@ -315,7 +282,7 @@ async function proxyUrlViaNetease(
     return null;
   }
   diag(`[网易兜底] outer 链接验活通过 (kind=${detail.kind})`);
-  return buildJsonResponse(data, "url", "netease");
+  return buildJsonResponse(data, "url", "netease", { "X-Source": "netease" });
 }
 
 async function proxyPlaylistViaNetease(url: URL): Promise<Response | null> {
@@ -327,7 +294,7 @@ async function proxyPlaylistViaNetease(url: URL): Promise<Response | null> {
   return buildJsonResponse(data, "playlist", "netease");
 }
 
-/** GD 上游不可用（网络失败/521/5xx）时按类型走替代链；搜索带社区 API 降级（P3） */
+/** 网易替代链：全部类型的唯一上游路径；搜索带社区 API 降级（网易 → i-meto → 酷我，P3） */
 async function proxyApiViaNeteaseFallback(
   types: string,
   url: URL,
@@ -361,7 +328,7 @@ async function proxyApiRequest(url: URL, request: Request, env: unknown): Promis
     return jsonError(400, "missing_types");
   }
 
-  // === 取链诊断：types=url 时收集 [LX] 诊断行，LX 失败后随 GD/网易响应带回 ===
+  // === 取链诊断：types=url 时收集 [LX] 诊断行，LX 失败后随网易兜底响应带回 ===
   const diagLines: string[] = [];
   if (types === "url") {
     if (isLxEnabled(env)) {
@@ -374,7 +341,7 @@ async function proxyApiRequest(url: URL, request: Request, env: unknown): Promis
         diagLines.push(
           `[LX] 取链异常: ${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`
         );
-        logDebug("[Proxy] LX 源异常，降级 GD:", error);
+        logDebug("[Proxy] LX 源异常，走网易兜底:", error);
       }
     } else {
       diagLines.push("[LX] 已被环境变量禁用 (LX_ENABLE/LX_SOURCE)");
@@ -382,60 +349,10 @@ async function proxyApiRequest(url: URL, request: Request, env: unknown): Promis
   }
   // === LX 逻辑结束 ===
 
-  const apiUrl = new URL(API_BASE_URL);
-  forwardSearchParams(url.searchParams, apiUrl, ["target"]);
-
-  const upstream = await fetch(apiUrl.toString(), {
-    headers: buildUpstreamHeaders(request),
-  }).catch(() => null);
-
-  if (!upstream) {
-    // GD 网络层不可达 → 搜索/歌词/封面/榜单/URL 走网易替代
-    const response = await proxyApiViaNeteaseFallback(types, url, diagLines);
-    return await withDiag(response, types, diagLines);
-  }
-
-  const source = apiUrl.searchParams.get("source") || "";
-  const headers = buildResponseHeaders(upstream.headers, types, source);
-
-  if (upstream.status === 429) {
-    const retryAfter = upstream.headers.get("retry-after") || "";
-    headers.set("Cache-Control", "no-store");
-    const rateLimited = new Response(
-      JSON.stringify({
-        error: "rate_limited",
-        retryAfter: retryAfter ? Number(retryAfter) || retryAfter : null,
-      }),
-      { status: 429, headers }
-    );
-    return await withDiag(rateLimited, types, diagLines);
-  }
-
-  if (upstream.status >= 500) {
-    // GD 521/5xx → 同样走网易替代；替代也失败时保持原有 502 行为
-    const fallbackResponse = await proxyApiViaNeteaseFallback(types, url, diagLines);
-    if (fallbackResponse.status === 200) {
-      return await withDiag(fallbackResponse, types, diagLines);
-    }
-    return await withDiag(
-      new Response(JSON.stringify({ error: "upstream_unavailable" }), {
-        status: 502,
-        headers,
-      }),
-      types,
-      diagLines
-    );
-  }
-
-  return await withDiag(
-    new Response(upstream.body, {
-      status: upstream.status,
-      statusText: upstream.statusText,
-      headers,
-    }),
-    types,
-    diagLines
-  );
+  // NOGD：GD 上游已彻底移除；搜索/歌词/封面/榜单/取链统一走替代链
+  // （搜索含 网易 → i-meto meting → 酷我 r.s 降级；types=url 由 LX 优先后落到网易 outer 验活兜底）
+  const response = await proxyApiViaNeteaseFallback(types, url, diagLines);
+  return await withDiag(response, types, diagLines);
 }
 
 /** types=url 响应注入诊断（FIX2-PLAN P0）：不改变原状态码与既有字段 */

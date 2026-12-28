@@ -8,7 +8,8 @@
  *   假说 B 根因），源脚本经 lx-source-module.ts 静态打包、模块顶层执行：
  *   单例垫片先注入 globalThis.lx，源脚本顶层注册 handler 并 send inited。
  *   每次调用在单例垫片上按请求配置钳制/日志（configure），多预算并发由垫片兜底。
- * - 竞速与超时：源脚本内部按平台固定顺序串行尝试后端（官方脚本不可改动），
+ * - 竞速与超时：源脚本内部按平台固定顺序串行尝试后端（官方脚本除 2026-12-28 按
+ *   NOGD 方案移除 gd/GDStudio 后端外不做改动），
  *   垫片将单请求超时钳制到 BACKEND_TIMEOUT_MS，并对整次调用施加 TOTAL_TIMEOUT_MS
  *   总预算（超时 fail-fast 剩余后端），Promise.race 兜底外层超时。
  * - Worker 侧验活：返回 URL 经 Level1 HEAD → Level2 Range(4KB) + 音频魔数校验后才返回给前端。
@@ -416,7 +417,7 @@ export interface FetchLxUrlParams {
 /**
  * LX 播放链接获取主入口：
  * 加载源 →（预算内）调用 handler → Promise.race 总超时兜底 → 验活。
- * 任一环节失败返回 null，由 proxy.ts 降级 GD。
+ * 任一环节失败返回 null，由 proxy.ts 走网易 outer 兜底（NOGD：不再降级 GD）。
  */
 export async function fetchLxUrl(params: FetchLxUrlParams): Promise<string | null> {
   const log = params.log || (() => {});

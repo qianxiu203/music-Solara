@@ -35,9 +35,8 @@ afterEach(() => {
 const MP3_BYTES = new Uint8Array([0xff, 0xfb, 0x90, 0x00, 0x01]);
 
 describe("types=url 诊断注入（假说区分）", () => {
-  it("LX 被禁用 + GD 不可达 + 网易兜底 outer 验活通过 → 200 带 diag 标记禁用原因（假说 B 通道）", async () => {
+  it("LX 被禁用 + 网易兜底 outer 验活通过 → 200 带 diag 标记禁用原因（假说 B 通道）", async () => {
     stubFetch([
-      { match: /gdstudio\.xyz/, respond: () => Promise.reject(new Error("network down")) },
       {
         match: /song\/detail/,
         respond: () => new Response(JSON.stringify({ songs: [{ id: 186016 }] }), { status: 200 }),
@@ -60,7 +59,6 @@ describe("types=url 诊断注入（假说区分）", () => {
 
   it("LX 被禁用 + 网易兜底 outer 返回 HTML → 502 拒绝假活链，diag 记录验活失败", async () => {
     stubFetch([
-      { match: /gdstudio\.xyz/, respond: () => Promise.reject(new Error("network down")) },
       {
         match: /song\/detail/,
         respond: () => new Response(JSON.stringify({ songs: [{ id: 186016 }] }), { status: 200 }),
@@ -87,9 +85,9 @@ describe("types=url 诊断注入（假说区分）", () => {
     ).toBe(true);
   });
 
-  it("LX 启用但后端全失败 + GD 不可达 + 网易兜底失败 → 502 带 LX 加载成功与后端统计 diag", async () => {
+  it("LX 启用但后端全失败 + 网易兜底失败 → 502 带 LX 加载成功与后端统计 diag", async () => {
     stubFetch([
-      // 所有后端/上游请求一律网络失败：LX 请求、GD、网易 detail 全挂
+      // 所有后端/上游请求一律网络失败：LX 请求、网易 detail 全挂
       { match: /.*/, respond: () => Promise.reject(new Error("connection refused")) },
     ]);
     const response = await onRequest({
@@ -107,7 +105,6 @@ describe("types=url 诊断注入（假说区分）", () => {
 
   it("search 类型不注入 diag（诊断只挂取链响应）", async () => {
     stubFetch([
-      { match: /gdstudio\.xyz/, respond: () => Promise.reject(new Error("network down")) },
       {
         match: /i-meto\.com/,
         respond: () =>
