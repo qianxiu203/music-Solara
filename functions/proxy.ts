@@ -1,5 +1,6 @@
 import {
   fetchLxUrl,
+  formatProbeAttemptLines,
   isLxEnabled,
   verifyUrlLiveDetailed,
   DEFAULT_LX_SOURCE,
@@ -164,6 +165,12 @@ async function proxyUrlViaLxSource(
     env,
     fetchImpl: fetch.bind(globalThis),
     log: diag,
+    // PROBE-PLAN 诊断：验活探测摘要（每条 Range 尝试一行，最多 2 条）随 diag 带回
+    onLivenessAttempts: (attempts) => {
+      for (const line of formatProbeAttemptLines(attempts)) {
+        diag(line);
+      }
+    },
   });
 
   if (!liveUrl) {
@@ -273,13 +280,25 @@ async function proxyUrlViaNetease(
     return null;
   }
   // FIX2-PLAN P1：outer 拼接链对付费/下架歌曲是 HTML 假活（Range 拉回 HTML），
-  // 返回前必须过字节验活——终判落在音频魔数上，与 LX 链路同一标准
-  const detail = await verifyUrlLiveDetailed(data.url, fetch.bind(globalThis));
+  // 返回前必须过字节验活——终判落在音频魔数上，与 LX 链路同一标准。
+  // PROBE-PLAN：网易 outer 自身按单次验活（不对非音频确定性结果复测）
+  const detail = await verifyUrlLiveDetailed(data.url, fetch.bind(globalThis), undefined, undefined, {
+    allowTransientRetry: false,
+  });
+  const outerAttempts = formatProbeAttemptLines(detail.attempts);
   if (!detail.ok) {
+    const lastOutcome =
+      (detail.attempts ?? []).filter((a) => a.phase === "RANGE").slice(-1)[0]?.outcome ?? "unknown";
+    for (const line of outerAttempts) {
+      diag(line);
+    }
     diag(
-      `[网易兜底] outer 链接未通过字节验活 (headOk=${detail.headStatusOk}, probeOk=${detail.probeStatusOk}, kind=${detail.kind ?? "未识别"})，拒绝返回: ${data.url}`
+      `[网易兜底] outer 链接未通过字节验活 (headOk=${detail.headStatusOk}, probeOk=${detail.probeStatusOk}, kind=${detail.kind ?? "未识别"}, outcome=${lastOutcome})，拒绝返回: ${data.url}`
     );
     return null;
+  }
+  for (const line of outerAttempts) {
+    diag(line);
   }
   diag(`[网易兜底] outer 链接验活通过 (kind=${detail.kind})`);
   return buildJsonResponse(data, "url", "netease", { "X-Source": "netease" });

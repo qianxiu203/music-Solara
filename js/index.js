@@ -938,6 +938,80 @@ const API = {
 
 Object.freeze(API);
 
+// ============ 取链 502 单次补试（PROBE-PLAN 前端取链重试） ============
+// 仅对 /proxy?types=url 的明确 HTTP 502 自动补 1 次请求（封顶 2 次 HTTP 请求，退避 250ms，
+// 单请求超时 10s）；超时/网络挂起/非 502 错误立即抛出，不对搜索/歌词/封面/下载附加重试。
+// 当前播放取链请求的取消控制器（切歌/清空播放器时 abort 旧请求）
+let activePlayUrlAbortController = null;
+
+// BEGIN SONG URL RETRY HELPERS（纯函数段，无 DOM 依赖：tests/song-url-retry.test.ts 抽取执行）
+async function defaultFetchSongUrlImpl(url, options) {
+    const response = await fetch(url, {
+        headers: { "Accept": "application/json" },
+        signal: options && options.signal,
+    });
+    if (!response.ok) {
+        const error = new Error(`Request failed with status ${response.status}`);
+        error.status = response.status;
+        throw error;
+    }
+    return response.json();
+}
+
+async function fetchSongUrlWithRetry(url, options = {}) {
+    const {
+        fetchImpl = defaultFetchSongUrlImpl,
+        signal = null,
+        requestTimeoutMs = 10000,
+        backoffMs = 250,
+        sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms)),
+        beforeRetry = null,
+        isCancelled = null,
+    } = options;
+
+    const attempt = async () => {
+        const controller = new AbortController();
+        const onExternalAbort = () => controller.abort();
+        if (signal) {
+            if (signal.aborted) {
+                controller.abort();
+            } else {
+                signal.addEventListener('abort', onExternalAbort, { once: true });
+            }
+        }
+        const timer = requestTimeoutMs > 0 ? setTimeout(() => controller.abort(), requestTimeoutMs) : null;
+        try {
+            return await fetchImpl(url, { signal: controller.signal });
+        } finally {
+            if (timer) clearTimeout(timer);
+            if (signal) {
+                signal.removeEventListener('abort', onExternalAbort);
+            }
+        }
+    };
+
+    try {
+        return await attempt();
+    } catch (error) {
+        // 仅首个明确 502 补试 1 次；超时/网络挂起/非 502/请求被取消一律立即抛出
+        if (!error || error.status !== 502) {
+            throw error;
+        }
+        if ((signal && signal.aborted) || (isCancelled && isCancelled())) {
+            throw error;
+        }
+        if (typeof beforeRetry === 'function') {
+            beforeRetry();
+        }
+        await sleep(backoffMs);
+        if ((signal && signal.aborted) || (isCancelled && isCancelled())) {
+            throw error;
+        }
+        return await attempt();
+    }
+}
+// END SONG URL RETRY HELPERS
+
 const state = {
     onlineSongs: [],
     searchResults: cloneSearchResults(savedLastSearchState?.results) || [],
@@ -986,6 +1060,9 @@ const state = {
     currentGradient: '',
     isMobileInlineLyricsOpen: false,
     selectedSearchResults: new Set(),
+    // 播放请求世代（PROBE-PLAN 前端竞态防护）：每次开始播放/切歌/清空播放器递增，
+    // 过期世代的取链响应直接放弃（不设置 audio.src、不显示错误、不自动发下一请求）
+    playRequestGeneration: 0,
 };
 
 let importSelectedMenuOutsideHandler = null;
@@ -4784,6 +4861,16 @@ function removeFromPlaylist(index) {
 
     if (removingCurrent) {
         if (state.playlistSongs.length === 1) {
+            // 移除当前唯一歌曲即清空播放器：递增取链世代并取消等待中的取链请求
+            state.playRequestGeneration += 1;
+            if (activePlayUrlAbortController) {
+                try {
+                    activePlayUrlAbortController.abort();
+                } catch (abortError) {
+                    // 控制器已失效，忽略
+                }
+                activePlayUrlAbortController = null;
+            }
             dom.audioPlayer.pause();
             dom.audioPlayer.src = "";
             state.currentTrackIndex = -1;
@@ -5243,6 +5330,17 @@ function handleImportFavoritesChange(event) {
 function clearPlaylist() {
     if (state.playlistSongs.length === 0) return;
 
+    // 清空播放器：递增取链世代并取消等待中的取链请求（PROBE-PLAN 竞态防护）
+    state.playRequestGeneration += 1;
+    if (activePlayUrlAbortController) {
+        try {
+            activePlayUrlAbortController.abort();
+        } catch (abortError) {
+            // 控制器已失效，忽略
+        }
+        activePlayUrlAbortController = null;
+    }
+
     if (state.currentPlaylist === "playlist") {
         dom.audioPlayer.pause();
         dom.audioPlayer.src = "";
@@ -5343,6 +5441,20 @@ function waitForAudioReady(player) {
 async function playSong(song, options = {}) {
     const { autoplay = true, startTime = 0, preserveProgress = false } = options;
 
+    // 取链竞态防护（PROBE-PLAN）：开始播放即递增世代，并取消仍在等待中的上一个取链请求；
+    // 重复点击同一首也以新世代作废旧请求
+    state.playRequestGeneration += 1;
+    const playGeneration = state.playRequestGeneration;
+    if (activePlayUrlAbortController) {
+        try {
+            activePlayUrlAbortController.abort();
+        } catch (abortError) {
+            // 旧控制器已失效，忽略
+        }
+    }
+    activePlayUrlAbortController = new AbortController();
+    const playUrlSignal = activePlayUrlAbortController.signal;
+
     window.clearTimeout(pendingPaletteTimer);
     state.audioReadyForPalette = false;
     state.pendingPaletteData = null;
@@ -5357,7 +5469,27 @@ async function playSong(song, options = {}) {
         const audioUrl = API.getSongUrlViaLx(song, quality);
         debugLog(`获取音频URL: ${audioUrl}`);
 
-        const audioData = await API.fetchJson(audioUrl);
+        let audioData = null;
+        try {
+            audioData = await fetchSongUrlWithRetry(audioUrl, {
+                signal: playUrlSignal,
+                isCancelled: () => state.playRequestGeneration !== playGeneration,
+                beforeRetry: () => showNotification('正在重试播放地址…', 'warning'),
+            });
+        } catch (urlFetchError) {
+            if (state.playRequestGeneration !== playGeneration) {
+                // 世代过期：新播放请求/清空播放器已接管，静默放弃旧请求
+                debugLog('取链请求已过期，丢弃旧播放请求');
+                return;
+            }
+            throw urlFetchError;
+        }
+
+        if (state.playRequestGeneration !== playGeneration) {
+            // 世代过期：放弃过期响应，不设置 audio.src、不显示错误
+            debugLog('取链结果已过期（新播放请求已启动），丢弃');
+            return;
+        }
 
         if (!audioData || !audioData.url) {
             throw new Error('无法获取音频播放地址');
@@ -5410,15 +5542,28 @@ async function playSong(song, options = {}) {
         let usedFallbackAudio = false;
 
         for (const candidateUrl of candidateAudioUrls) {
+            if (state.playRequestGeneration !== playGeneration) {
+                // 世代过期：停止音频加载竞争，不再覆盖新歌的 audio.src
+                debugLog('音频加载已过期（新播放请求已启动），停止候选地址回退');
+                return;
+            }
             dom.audioPlayer.src = candidateUrl;
             dom.audioPlayer.load();
 
             try {
                 await waitForAudioReady(dom.audioPlayer);
+                if (state.playRequestGeneration !== playGeneration) {
+                    // 加载完成前已切歌：丢弃本次加载结果
+                    debugLog('音频加载完成前已切换歌曲，丢弃旧加载');
+                    return;
+                }
                 selectedAudioUrl = candidateUrl;
                 usedFallbackAudio = candidateUrl !== primaryAudioUrl && candidateAudioUrls.length > 1;
                 break;
             } catch (error) {
+                if (state.playRequestGeneration !== playGeneration) {
+                    return;
+                }
                 lastAudioError = error;
                 console.warn('音频元数据加载异常', error);
 
@@ -5429,6 +5574,9 @@ async function playSong(song, options = {}) {
         }
 
         if (!selectedAudioUrl) {
+            if (state.playRequestGeneration !== playGeneration) {
+                return;
+            }
             throw lastAudioError || new Error('音频加载失败');
         }
 
@@ -5476,6 +5624,10 @@ async function playSong(song, options = {}) {
         console.error('播放歌曲失败:', error);
         throw error;
     } finally {
+        // 本次播放请求已结束（成功/失败/过期）：若世代未被接替则清理取消控制器
+        if (state.playRequestGeneration === playGeneration) {
+            activePlayUrlAbortController = null;
+        }
         savePlayerState();
     }
 }

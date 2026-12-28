@@ -7,12 +7,17 @@ import { onRequest } from "../functions/proxy";
 
 const OUTER_URL = "https://music.163.com/song/media/outer/url?id=186016";
 
-function stubFetch(routes: Array<{ match: RegExp; respond: () => Promise<Response> | Response }>): void {
-  const impl = (input: string | URL | Request): Promise<Response> => {
+function stubFetch(
+  routes: Array<{
+    match: RegExp;
+    respond: (input?: string | URL | Request, init?: RequestInit) => Promise<Response> | Response;
+  }>
+): void {
+  const impl = (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = String(input);
     for (const route of routes) {
       if (route.match.test(url)) {
-        return Promise.resolve(route.respond());
+        return Promise.resolve(route.respond(input, init));
       }
     }
     return Promise.reject(new Error(`no route for ${url}`));
@@ -83,6 +88,37 @@ describe("types=url 诊断注入（假说区分）", () => {
     expect(
       diag.some((line) => line.includes("outer 链接未通过字节验活") && line.includes("拒绝返回"))
     ).toBe(true);
+    // PROBE-PLAN：确定性非音频立即拒绝（diag 带 outcome 分类），不重试 outer 假链
+    expect(diag.some((line) => line.includes("outcome=non_audio") && line.includes("prefix=<"))).toBe(true);
+  });
+
+  it("PROBE-PLAN：outer 假链（HTML）确定性拒绝 → 验活恰好 1 HEAD + 1 GET（不重试）", async () => {
+    const outerMethods: string[] = [];
+    stubFetch([
+      {
+        match: /song\/detail/,
+        respond: () => new Response(JSON.stringify({ songs: [{ id: 186016 }] }), { status: 200 }),
+      },
+      {
+        match: /song\/media\/outer/,
+        respond: (input?: string | URL | Request, init?: RequestInit) => {
+          const method = (init?.method || (input instanceof Request ? input.method : "GET")).toUpperCase();
+          outerMethods.push(method);
+          return new Response("<html>404 NOT FOUND</html>", {
+            status: 200,
+            headers: { "Content-Type": "text/html" },
+          });
+        },
+      },
+    ]);
+    const response = await onRequest({
+      request: makeRequest("types=url&source=netease&id=186016&br=320"),
+      env: { LX_ENABLE: "false" },
+    });
+    expect(response.status).toBe(502);
+    // 单次验活 = 1 次 HEAD + 1 次 Range GET；HTML 确定性拒绝后不得出现第 2 次 GET
+    expect(outerMethods.filter((m) => m === "GET")).toHaveLength(1);
+    expect(outerMethods.filter((m) => m === "HEAD")).toHaveLength(1);
   });
 
   it("LX 启用但后端全失败 + 网易兜底失败 → 502 带 LX 加载成功与后端统计 diag", async () => {

@@ -175,6 +175,39 @@ export async function loadLxSource(
   return { shim: singleton, sourceKey, version: entry.version, initedPlatforms: platforms };
 }
 
+export type AudioKind = "mp3" | "m4a" | "flac" | "ogg" | "wav";
+
+/** 单次探测结果分类（PROBE-PLAN）：accepted = 200/206 + 足够识别头 + 音频魔数命中 */
+export type ProbeOutcome = "accepted" | "timeout" | "network" | "http" | "non_audio";
+
+/** 探测阶段：HEAD 仅作诊断/短路信息，Range GET 同时提供状态与字节证据 */
+export type ProbePhase = "HEAD" | "RANGE";
+
+/** 单次探测结构化结果（PROBE-PLAN）：状态、关键响应头、字节证据与失败分类合并为一条 */
+export interface ProbeAttempt {
+  /** Range 尝试序号（1 起）；HEAD 摘要记为 0 */
+  attempt: number;
+  phase: ProbePhase;
+  elapsedMs: number;
+  /** redirect follow 后的最终 HTTP 状态；null = 请求未发出或异常/超时 */
+  status: number | null;
+  contentType: string | null;
+  contentRange: string | null;
+  contentLength: number | null;
+  bytesRead: number;
+  kind: AudioKind | null;
+  redirected: boolean;
+  /** redirect follow 后的最终 host（截断，避免完整 URL 泄漏） */
+  finalHost: string | null;
+  /** 非音频体前缀分类："<" / "{" / "unknown" / "empty"（只记分类，不输出原始字节） */
+  bodyPrefix: string | null;
+  outcome: ProbeOutcome;
+  /** 瞬态失败（timeout/network/429/5xx/空体短体/可疑 200 非音频）→ 允许一次受预算复测；确定性失败立即拒绝 */
+  transient: boolean;
+  /** 0 = 首试，1 = 复测 */
+  retryIndex: number;
+}
+
 export interface LivenessConfig {
   quickHead: (url: string, timeoutMs: number) => Promise<boolean>;
   rangeCheck: (url: string, timeoutMs: number) => Promise<boolean>;
@@ -182,9 +215,10 @@ export interface LivenessConfig {
   byteCheck?: (url: string, timeoutMs: number) => Promise<boolean>;
   /** Level 3 细分：返回识别出的音频格式（诊断用，与 byteCheck 共享探测缓存）；缺省时细分只有布尔 */
   probeKind?: (url: string, timeoutMs: number) => Promise<AudioKind | null>;
+  /** 结构化单次探测（PROBE-PLAN）：一次 Range GET 同时返回状态/头/字节证据与失败分类。
+   *  存在时 verifyUrlLive/verifyUrlLiveDetailed 走结构化编排（瞬态失败复测 1 次），不走布尔三段路径 */
+  probe?: (url: string, timeoutMs: number) => Promise<ProbeAttempt>;
 }
-
-export type AudioKind = "mp3" | "m4a" | "flac" | "ogg" | "wav";
 
 /** 音频魔数识别（FIX-PLAN P1）：命中返回格式，未识别返回 null（含 HTML 错误页） */
 export function detectAudioKind(buffer: ArrayBuffer): AudioKind | null {
@@ -218,11 +252,15 @@ export function detectAudioKind(buffer: ArrayBuffer): AudioKind | null {
 }
 
 /** 读取响应体前 maxBytes 字节后立即 cancel，避免 CDN 忽略 Range 时下载整首歌 */
-async function readBodyPrefix(response: Response, maxBytes: number): Promise<ArrayBuffer> {
+async function readBodyPrefix(
+  response: Response,
+  maxBytes: number
+): Promise<{ buffer: ArrayBuffer; bytesRead: number }> {
   const declared = Number(response.headers.get("content-length") || 0);
   const body = response.body;
   if (!body || (declared > 0 && declared <= maxBytes)) {
-    return response.arrayBuffer();
+    const buffer = await response.arrayBuffer();
+    return { buffer, bytesRead: buffer.byteLength };
   }
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
@@ -249,12 +287,52 @@ async function readBodyPrefix(response: Response, maxBytes: number): Promise<Arr
     merged.set(chunk, offset);
     offset += chunk.length;
   }
-  return merged.buffer;
+  return { buffer: merged.buffer, bytesRead: received };
 }
 
 const LIVENESS_PROBE_BYTES = 4096;
 
-/** Level1 HEAD / Level2 Range / Level3 音频魔数验活（Worker fetch 实现） */
+/** 复测参数（PROBE-PLAN）：仅瞬态失败同 URL 复测 1 次（总 2 次 Range 请求），受共享预算约束 */
+export const LIVENESS_RETRY_BACKOFF_MS = 150;
+export const LIVENESS_RETRY_BUDGET_MS = 1650;
+export const LIVENESS_RETRY_MIN_PROBE_MS = 200;
+
+function truncateDiagValue(value: string | null, maxLen = 40): string | null {
+  if (value == null) {
+    return null;
+  }
+  return value.length > maxLen ? `${value.slice(0, maxLen)}…` : value;
+}
+
+/** 网易 outer 假链的确定性终点：302 落到 music.163.com/404 的 HTML 页（PROBE-PLAN 实证） */
+export function isNeteaseOuter404Final(finalUrl: string | null): boolean {
+  if (!finalUrl) {
+    return false;
+  }
+  try {
+    const parsed = new URL(finalUrl);
+    return parsed.hostname === "music.163.com" && parsed.pathname.replace(/\/+$/, "").startsWith("/404");
+  } catch {
+    return false;
+  }
+}
+
+/** 非音频体前缀分类（PROBE-PLAN）：只记分类，不输出原始字节 */
+function classifyBodyPrefix(buffer: ArrayBuffer, bytesRead: number): string {
+  if (bytesRead === 0) {
+    return "empty";
+  }
+  const first = new Uint8Array(buffer, 0, 1)[0];
+  if (first === 0x3c) {
+    return "<"; // HTML 错误页（<!DOCTYPE / <html> 等）
+  }
+  if (first === 0x7b) {
+    return "{"; // JSON 错误体
+  }
+  return "unknown";
+}
+
+/** 默认验活实现（Worker fetch）：HEAD 布尔 + 结构化 Range 探测（状态与字节证据单次合并） */
 export function defaultLivenessConfig(fetchImpl: typeof fetch): LivenessConfig {
   const requestLike = async (url: string, method: string, timeoutMs: number): Promise<boolean> => {
     const controller = new AbortController();
@@ -274,17 +352,28 @@ export function defaultLivenessConfig(fetchImpl: typeof fetch): LivenessConfig {
     }
   };
 
-  // L2 与 L3 都是带 Range 的 GET：共用同一探测（状态 + 魔数缓存单槽），避免同一 URL 连打两次
-  let probedUrl: string | null = null;
-  let probedStatusOk = false;
-  let probedKind: AudioKind | null = null;
-
-  const probe = async (url: string, timeoutMs: number): Promise<{ statusOk: boolean; kind: AudioKind | null }> => {
-    if (url === probedUrl) {
-      return { statusOk: probedStatusOk, kind: probedKind };
-    }
+  // 单次 Range GET：状态、关键响应头、前缀字节与失败分类合并为一条结构化结果（PROBE-PLAN）。
+  // 不做跨调用缓存：瞬态失败必须真实复测（重试失败不得被单次缓存吞掉），复测即再次 fetch。
+  const probeOnce = async (url: string, timeoutMs: number): Promise<ProbeAttempt> => {
+    const startedAt = Date.now();
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const timer = setTimeout(() => controller.abort(), Math.max(0, timeoutMs));
+    const base = {
+      attempt: 0,
+      retryIndex: 0,
+      phase: "RANGE" as ProbePhase,
+      contentType: null as string | null,
+      contentRange: null as string | null,
+      contentLength: null as number | null,
+      bytesRead: 0,
+      kind: null as AudioKind | null,
+      redirected: false,
+      finalHost: null as string | null,
+      bodyPrefix: null as string | null,
+    };
+    const finish = (
+      partial: Partial<ProbeAttempt> & Pick<ProbeAttempt, "status" | "outcome" | "transient">
+    ): ProbeAttempt => ({ ...base, elapsedMs: Date.now() - startedAt, ...partial });
     try {
       const response = await fetchImpl(url, {
         method: "GET",
@@ -292,15 +381,108 @@ export function defaultLivenessConfig(fetchImpl: typeof fetch): LivenessConfig {
         signal: controller.signal,
         redirect: "follow",
       });
-      const statusOk = response.status >= 200 && response.status < 400;
-      const kind = statusOk ? detectAudioKind(await readBodyPrefix(response, LIVENESS_PROBE_BYTES)) : null;
-      probedUrl = url;
-      probedStatusOk = statusOk;
-      probedKind = kind;
-      return { statusOk, kind };
+      const status = response.status;
+      const contentType = response.headers.get("content-type");
+      const contentRange = response.headers.get("content-range");
+      const rawLength = response.headers.get("content-length");
+      const declaredLength = rawLength != null ? Number(rawLength) : Number.NaN;
+      const contentLength = Number.isFinite(declaredLength) ? declaredLength : null;
+      const finalUrl = response.url || null;
+      let finalHost: string | null = null;
+      try {
+        finalHost = finalUrl ? truncateDiagValue(new URL(finalUrl).host, 64) : null;
+      } catch {
+        finalHost = null;
+      }
+      const redirected = Boolean(finalUrl && finalUrl !== url);
+
+      // 网易 outer 假链终点（music.163.com/404 HTML）：确定性拒绝，不读体、不复测
+      if (isNeteaseOuter404Final(finalUrl)) {
+        return finish({
+          status,
+          contentType,
+          contentRange,
+          contentLength,
+          redirected,
+          finalHost,
+          outcome: "non_audio",
+          transient: false,
+        });
+      }
+
+      if (status === 200 || status === 206) {
+        let buffer: ArrayBuffer;
+        let bytesRead = 0;
+        try {
+          const read = await readBodyPrefix(response, LIVENESS_PROBE_BYTES);
+          buffer = read.buffer;
+          bytesRead = read.bytesRead;
+        } catch {
+          // 读前缀时流被中断/超时：与请求级失败同样按瞬态处理（受预算复测一次）
+          const timedOut = controller.signal.aborted;
+          return finish({
+            status,
+            contentType,
+            contentRange,
+            contentLength,
+            redirected,
+            finalHost,
+            outcome: timedOut ? "timeout" : "network",
+            transient: true,
+          });
+        }
+        const kind = detectAudioKind(buffer);
+        const bodyPrefix = classifyBodyPrefix(buffer, bytesRead);
+        if (kind) {
+          if (status === 206) {
+            // 206 契约：Content-Range 以 bytes 开头且起点为 0（PROBE-PLAN 状态与字节安全边界）
+            const rangeValid = !!contentRange && /^bytes\s+0-/i.test(contentRange.trim());
+            if (!rangeValid) {
+              return finish({
+                status, contentType, contentRange, contentLength, bytesRead,
+                kind, redirected, finalHost, bodyPrefix,
+                outcome: "non_audio", transient: false,
+              });
+            }
+          } else if (contentType && contentType.toLowerCase().includes("text/html")) {
+            // CDN 忽略 Range 返回 200 的兼容路径：魔数命中且 Content-Type 非 HTML 才允许
+            return finish({
+              status, contentType, contentRange, contentLength, bytesRead,
+              kind, redirected, finalHost, bodyPrefix,
+              outcome: "non_audio", transient: false,
+            });
+          }
+          return finish({
+            status, contentType, contentRange, contentLength, bytesRead,
+            kind, redirected, finalHost, bodyPrefix,
+            outcome: "accepted", transient: false,
+          });
+        }
+        // 魔数未识别：HTML/JSON 前缀确定性拒绝；空体/短体/unknown 视为瞬态，允许一次受预算复测
+        const deterministic = bodyPrefix === "<" || bodyPrefix === "{";
+        return finish({
+          status, contentType, contentRange, contentLength, bytesRead,
+          kind: null, redirected, finalHost, bodyPrefix,
+          outcome: "non_audio", transient: !deterministic,
+        });
+      }
+
+      if (status >= 200 && status < 300) {
+        // 2xx 但非 200/206（如 204）：状态契约不满足，确定性拒绝（最终通过要求 200/206）
+        return finish({
+          status, contentType, contentRange, contentLength, redirected, finalHost,
+          outcome: "http", transient: false,
+        });
+      }
+      // 429/5xx → 瞬态（受预算复测一次）；404/410、其余 4xx、最终 3xx/1xx → 确定性拒绝
+      const transient = status === 429 || status >= 500;
+      return finish({
+        status, contentType, contentRange, contentLength, redirected, finalHost,
+        outcome: "http", transient,
+      });
     } catch {
-      // 网络/超时失败不入缓存（URL 可能瞬断，后续重试应真实发请求）
-      return { statusOk: false, kind: null };
+      const timedOut = controller.signal.aborted;
+      return finish({ status: null, outcome: timedOut ? "timeout" : "network", transient: true });
     } finally {
       clearTimeout(timer);
     }
@@ -308,14 +490,16 @@ export function defaultLivenessConfig(fetchImpl: typeof fetch): LivenessConfig {
 
   return {
     quickHead: (url, timeoutMs) => requestLike(url, "HEAD", timeoutMs),
-    rangeCheck: async (url, timeoutMs) => (await probe(url, timeoutMs)).statusOk,
-    byteCheck: async (url, timeoutMs) => {
-      const result = await probe(url, timeoutMs);
-      return result.statusOk && result.kind !== null;
+    probe: probeOnce,
+    // 旧布尔接口保持可用（自定义调用方/测试桩兼容）；默认编排已改走 probe 结构化路径
+    rangeCheck: async (url, timeoutMs) => {
+      const result = await probeOnce(url, timeoutMs);
+      return result.status !== null && result.status >= 200 && result.status < 400;
     },
+    byteCheck: async (url, timeoutMs) => (await probeOnce(url, timeoutMs)).outcome === "accepted",
     probeKind: async (url, timeoutMs) => {
-      const result = await probe(url, timeoutMs);
-      return result.statusOk ? result.kind : null;
+      const result = await probeOnce(url, timeoutMs);
+      return result.outcome === "accepted" ? result.kind : null;
     },
   };
 }
@@ -329,6 +513,113 @@ export interface LivenessDetail {
   probeStatusOk: boolean | null;
   /** L3 魔数识别结果（null = 未执行或未识别，含 HTML/JSON/空体） */
   kind: AudioKind | null;
+  /** 结构化验活摘要（PROBE-PLAN）：最多 2 次 Range 尝试 + 1 条 HEAD 摘要，按序排列 */
+  attempts?: ProbeAttempt[];
+  /** 是否执行过一次复测（诊断） */
+  retried?: boolean;
+}
+
+/** 共享验活预算（PROBE-PLAN 总预算）：初次验活（HEAD+首试）整体 ≤ timeoutMs，复测最多追加 LIVENESS_RETRY_BUDGET_MS */
+interface StructuredVerifyBudget {
+  ok: boolean;
+  headStatusOk: boolean | null;
+  attempts: ProbeAttempt[];
+  /** 是否执行过一次复测（诊断） */
+  retried: boolean;
+}
+
+/** 结构化验活核心（PROBE-PLAN 后端验活设计）：HEAD 诊断 + 单次合并 Range 探测，仅瞬态失败复测 1 次 */
+async function verifyUrlLiveStructured(
+  url: string,
+  config: LivenessConfig,
+  timeoutMs: number,
+  options: VerifyOptions = {}
+): Promise<StructuredVerifyBudget> {
+  const attempts: ProbeAttempt[] = [];
+  const probe = config.probe;
+  if (!probe) {
+    // 类型上不可达：verifyUrlLive/verifyUrlLiveDetailed 已保证 probe 存在
+    return { ok: false, headStatusOk: null, attempts, retried: false };
+  }
+  // 共享 deadline：HEAD 与首次 Range 共用初次预算（1.5s），复测最多追加 1.65s（150ms 退避 + 1.5s 探测）
+  const startedAt = Date.now();
+  const initialDeadline = startedAt + timeoutMs;
+  const totalDeadline = initialDeadline + LIVENESS_RETRY_BUDGET_MS;
+
+  const headStartedAt = Date.now();
+  let headOk = false;
+  try {
+    headOk = await config.quickHead(url, Math.max(1, initialDeadline - Date.now()));
+  } catch {
+    headOk = false;
+  }
+  attempts.push({
+    attempt: 0,
+    phase: "HEAD",
+    elapsedMs: Date.now() - headStartedAt,
+    status: null,
+    contentType: null,
+    contentRange: null,
+    contentLength: null,
+    bytesRead: 0,
+    kind: null,
+    redirected: false,
+    finalHost: null,
+    bodyPrefix: null,
+    outcome: headOk ? "accepted" : "http",
+    transient: false,
+    retryIndex: 0,
+  } satisfies ProbeAttempt);
+
+  const runRangeAttempt = async (retryIndex: number): Promise<ProbeAttempt> => {
+    const cap =
+      retryIndex === 0
+        ? initialDeadline - Date.now() // 首试受初次预算约束
+        : Math.min(timeoutMs, totalDeadline - Date.now()); // 复测受追加预算约束
+    if (cap <= 0) {
+      // 预算已耗尽：记一条超时摘要，不再发起真实请求
+      return {
+        attempt: retryIndex + 1,
+        phase: "RANGE",
+        elapsedMs: 0,
+        status: null,
+        contentType: null,
+        contentRange: null,
+        contentLength: null,
+        bytesRead: 0,
+        kind: null,
+        redirected: false,
+        finalHost: null,
+        bodyPrefix: null,
+        outcome: "timeout",
+        transient: true,
+        retryIndex,
+      };
+    }
+    const result = await probe(url, cap);
+    return { ...result, attempt: retryIndex + 1, retryIndex };
+  };
+
+  const first = await runRangeAttempt(0);
+  attempts.push(first);
+  let finalAttempt = first;
+  let retried = false;
+  if (first.outcome !== "accepted" && first.transient && options.allowTransientRetry !== false) {
+    const retryWindow = totalDeadline - Date.now() - LIVENESS_RETRY_BACKOFF_MS;
+    if (retryWindow >= LIVENESS_RETRY_MIN_PROBE_MS) {
+      await new Promise((resolve) => setTimeout(resolve, LIVENESS_RETRY_BACKOFF_MS));
+      finalAttempt = await runRangeAttempt(1);
+      attempts.push(finalAttempt);
+      retried = true;
+    }
+  }
+
+  return {
+    ok: finalAttempt.outcome === "accepted",
+    headStatusOk: headOk,
+    attempts,
+    retried,
+  };
 }
 
 /** 三级验活编排：HEAD → Range → 音频魔数（FIX2-PLAN 2.3 / PLAN.md 2.4.2） */
@@ -350,57 +641,83 @@ export async function verifyUrlLive(
 
   // 实测教训（REPORT2 P1）：网易 outer 等假链接对 HEAD 返回 200、GET 返回 HTML，
   // 仅凭状态码的 L1/L2 都会放行。因此终判必须落在字节魔数上：
-  // - 无 byteCheck 的自定义 config（旧测试桩/调用方）保持纯状态语义（L1→L2）；
-  // - 默认 config 的 L2 GET 自带魔数校验（probe），HEAD 只用来提前短路纯 5xx。
+  // - 结构化 probe（默认 config）：单次合并探测，仅瞬态失败受预算复测一次，终判仍为魔数；
+  // - 无 byteCheck 的自定义 config（旧测试桩/调用方）保持纯状态语义（L1→L2）。
   if (!config.byteCheck) {
     if (await config.quickHead(url, timeoutMs)) {
       return true;
     }
     return config.rangeCheck(url, timeoutMs);
   }
-
-  // HEAD 成功仍要过字节校验（HEAD 200 的 HTML 假链接）；HEAD 失败时 L2 GET 兜底
-  if (!(await config.quickHead(url, timeoutMs))) {
-    if (!(await config.rangeCheck(url, timeoutMs))) {
-      return false;
+  if (!config.probe) {
+    // HEAD 成功仍要过字节校验（HEAD 200 的 HTML 假链接）；HEAD 失败时 L2 GET 兜底
+    if (!(await config.quickHead(url, timeoutMs))) {
+      if (!(await config.rangeCheck(url, timeoutMs))) {
+        return false;
+      }
     }
+    return config.byteCheck(url, timeoutMs);
   }
-  return config.byteCheck(url, timeoutMs);
+  return (await verifyUrlLiveStructured(url, config, timeoutMs)).ok;
+}
+
+/** 结构化验活选项（PROBE-PLAN）：网易 outer 自身按单次验活，显式关闭瞬态复测 */
+export interface VerifyOptions {
+  /** true（默认）= 瞬态失败同 URL 复测 1 次；false = 单次验活，不重试 */
+  allowTransientRetry?: boolean;
 }
 
 /**
  * 带细分结果的验活（FIX2-PLAN T1.4）：仅当 config.byteCheck 存在时给出 L1/L2/L3 明细，
  * 用于区分"状态不可用"（后端不可达/限流）与"状态可用但非音频"（outer 假活链被正确拦截）。
- * 编排与 verifyUrlLive 一致：HEAD 失败才走 L2 GET 兜底；终判必须落在字节魔数上。
+ * PROBE-PLAN：默认 config 走结构化探测（状态+字节证据单次合并，仅瞬态失败复测 1 次）；
+ * 自定义 config（无 probe）保持旧三段布尔编排；allowTransientRetry=false 时关闭复测。
  */
 export async function verifyUrlLiveDetailed(
   url: string,
   fetchImpl: typeof fetch,
   config: LivenessConfig = defaultLivenessConfig(fetchImpl),
-  timeoutMs = VERIFY_TIMEOUT_MS
+  timeoutMs = VERIFY_TIMEOUT_MS,
+  options: VerifyOptions = {}
 ): Promise<LivenessDetail> {
+  const invalid: LivenessDetail = { ok: false, headStatusOk: null, probeStatusOk: null, kind: null };
   let parsed: URL;
   try {
     parsed = new URL(url);
   } catch {
-    return { ok: false, headStatusOk: null, probeStatusOk: null, kind: null };
+    return invalid;
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return { ok: false, headStatusOk: null, probeStatusOk: null, kind: null };
+    return invalid;
   }
   if (!config.byteCheck) {
     const ok = await verifyUrlLive(url, fetchImpl, config, timeoutMs);
     return { ok, headStatusOk: null, probeStatusOk: null, kind: null };
   }
-
-  const headStatusOk = await config.quickHead(url, timeoutMs);
-  const probeStatusOk = await config.rangeCheck(url, timeoutMs);
-  if (!probeStatusOk) {
-    return { ok: false, headStatusOk, probeStatusOk, kind: null };
+  if (!config.probe) {
+    const headStatusOk = await config.quickHead(url, timeoutMs);
+    const probeStatusOk = await config.rangeCheck(url, timeoutMs);
+    if (!probeStatusOk) {
+      return { ok: false, headStatusOk, probeStatusOk, kind: null };
+    }
+    const byteOk = await config.byteCheck(url, timeoutMs);
+    const kindLabel = config.probeKind ? await config.probeKind(url, timeoutMs) : null;
+    return { ok: byteOk, headStatusOk, probeStatusOk, kind: byteOk ? kindLabel : null };
   }
-  const byteOk = await config.byteCheck(url, timeoutMs);
-  const kindLabel = config.probeKind ? await config.probeKind(url, timeoutMs) : null;
-  return { ok: byteOk, headStatusOk, probeStatusOk, kind: byteOk ? kindLabel : null };
+
+  const structured = await verifyUrlLiveStructured(url, config, timeoutMs, {
+    allowTransientRetry: options.allowTransientRetry !== false,
+  });
+  const rangeAttempts = structured.attempts.filter((a) => a.phase === "RANGE");
+  const finalAttempt = rangeAttempts[rangeAttempts.length - 1] ?? null;
+  return {
+    ok: structured.ok,
+    headStatusOk: structured.headStatusOk,
+    probeStatusOk: finalAttempt ? finalAttempt.status !== null && finalAttempt.status < 400 : null,
+    kind: structured.ok && finalAttempt ? finalAttempt.kind : null,
+    attempts: structured.attempts,
+    retried: structured.retried,
+  };
 }
 
 export interface FetchLxUrlParams {
@@ -412,6 +729,8 @@ export interface FetchLxUrlParams {
   fetchImpl: typeof fetch;
   log?: (message: string, ...rest: unknown[]) => void;
   verify?: LivenessConfig;
+  /** 传出验活结构化摘要（PROBE-PLAN 诊断）：成功与失败都带回，最多 2 次 Range 尝试 + 1 条 HEAD */
+  onLivenessAttempts?: (attempts: ProbeAttempt[]) => void;
 }
 
 /**
@@ -463,19 +782,38 @@ export async function fetchLxUrl(params: FetchLxUrlParams): Promise<string | nul
 
   const liveness = params.verify || defaultLivenessConfig(params.fetchImpl);
   const detail = await verifyUrlLiveDetailed(url, params.fetchImpl, liveness);
+  if (params.onLivenessAttempts) {
+    params.onLivenessAttempts(detail.attempts ?? []);
+  }
   if (!detail.ok) {
+    const lastOutcome =
+      (detail.attempts ?? []).filter((a) => a.phase === "RANGE").slice(-1)[0]?.outcome ?? "unknown";
     log(
-      `[LX] 验活失败: headOk=${fmtBool(detail.headStatusOk)}, probeOk=${fmtBool(detail.probeStatusOk)}, kind=${detail.kind ?? "未识别"}（音频魔数校验拒绝），降级: ${url.slice(0, 140)}`
+      `[LX] 验活失败: headOk=${fmtBool(detail.headStatusOk)}, probeOk=${fmtBool(detail.probeStatusOk)}, kind=${detail.kind ?? "未识别"}, outcome=${lastOutcome}${detail.retried ? ",复测1次仍失败" : ""}（音频魔数校验拒绝），降级: ${url.slice(0, 140)}`
     );
     return null;
   }
 
   log(
-    `[LX] 验活通过: kind=${detail.kind ?? "未知"}, headOk=${fmtBool(detail.headStatusOk)}, probeOk=${fmtBool(detail.probeStatusOk)}, 总耗时 ${Date.now() - startedAt}ms: ${url.slice(0, 140)}`
+    `[LX] 验活通过: kind=${detail.kind ?? "未知"}, headOk=${fmtBool(detail.headStatusOk)}, probeOk=${fmtBool(detail.probeStatusOk)}${detail.retried ? ",复测1次后通过" : ""}, 总耗时 ${Date.now() - startedAt}ms: ${url.slice(0, 140)}`
   );
   return url;
 }
 
 function fmtBool(value: boolean | null): string {
   return value === null ? "-" : value ? "true" : "false";
+}
+
+/** 验活探测摘要行（PROBE-PLAN 诊断字段）：每条 Range 尝试一行（最多 2 条），字段截断防日志泄漏 */
+export function formatProbeAttemptLines(attempts: ProbeAttempt[] | undefined | null): string[] {
+  if (!attempts || attempts.length === 0) {
+    return [];
+  }
+  return attempts
+    .filter((item) => item.phase === "RANGE")
+    .slice(0, 2)
+    .map(
+      (item) =>
+        `[LX] 验活探测 #${item.attempt} phase=${item.phase} status=${item.status ?? "-"} ct=${truncateDiagValue(item.contentType) ?? "-"} cr=${truncateDiagValue(item.contentRange) ?? "-"} len=${item.contentLength ?? "-"} read=${item.bytesRead} kind=${item.kind ?? "未识别"} host=${item.finalHost ?? "-"} prefix=${item.bodyPrefix ?? "-"} outcome=${item.outcome} elapsed=${item.elapsedMs}ms retry=${item.retryIndex}`
+    );
 }

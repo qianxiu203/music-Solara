@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   fetchLxUrl,
+  formatProbeAttemptLines,
   isLxEnabled,
   loadLxSource,
   LX_SOURCES,
@@ -13,6 +14,7 @@ import {
   BACKEND_TIMEOUT_MS,
   TOTAL_TIMEOUT_MS,
   type LivenessConfig,
+  type ProbeAttempt,
 } from "../functions/lib/lx-source-wrapper";
 import { LX_SOURCE_FILES } from "../functions/lib/lx-source-embed";
 
@@ -130,10 +132,13 @@ describe("verifyUrlLive 三级验活", () => {
     expect(await verifyUrlLive("https://cdn.test/song.flac", makeFetch(fail))).toBe(false);
   });
 
-  it("HEAD 5xx 但 Range 返回真音频字节（206）→ 通过（Level 2+3 兜底）", async () => {
+  it("HEAD 5xx 但 Range 返回真音频字节（206 + Content-Range）→ 通过（Level 2+3 兜底）", async () => {
     const mp3Bytes = new Uint8Array([0xff, 0xfb, 0x90, 0x00, 0x01, 0x02]);
     const headFailRangeOk = makeFetch((_url, init) =>
-      new Response(init?.method === "GET" ? mp3Bytes : null, { status: init?.method === "GET" ? 206 : 502 })
+      new Response(init?.method === "GET" ? mp3Bytes : null, {
+        status: init?.method === "GET" ? 206 : 502,
+        headers: init?.method === "GET" ? { "Content-Range": "bytes 0-5/5201314" } : undefined,
+      })
     );
     expect(await verifyUrlLive("https://cdn.test/song.flac", headFailRangeOk)).toBe(true);
   });
@@ -209,6 +214,343 @@ describe("verifyUrlLiveDetailed 诊断细分（FIX2-PLAN T1.4）", () => {
   });
 });
 
+// ============ PROBE-PLAN：结构化验活（状态+字节证据单次合并、瞬态复测 1 次、诊断字段） ============
+
+const MP3 = new Uint8Array([0xff, 0xfb, 0x90, 0x00, 0x01]);
+const HTML = new TextEncoder().encode("<!DOCTYPE html><html><body>404</body></html>");
+const JSON_BODY = new TextEncoder().encode('{"code":-460,"msg":"risk"}');
+
+function audio206(headers: Record<string, string> = {}): Response {
+  return new Response(MP3, {
+    status: 206,
+    headers: { "Content-Range": "bytes 0-4/5201314", "Content-Type": "audio/mpeg", ...headers },
+  });
+}
+
+/** 场景脚本：GET 第 n 次按脚本响应，HEAD 一律 5xx（绕开快路径直达 Range 探测） */
+function scriptedFetch(
+  getScript: Array<() => Response | Promise<Response>>
+): { fetchImpl: typeof fetch; getCalls: () => number } {
+  let getCalls = 0;
+  const fetchImpl = makeFetch((_url, init) => {
+    if (init?.method !== "GET") {
+      return Promise.resolve(new Response(null, { status: 502 }));
+    }
+    const index = getCalls;
+    getCalls += 1;
+    const step = getScript[Math.min(index, getScript.length - 1)];
+    return Promise.resolve(step());
+  });
+  return { fetchImpl, getCalls: () => getCalls };
+}
+
+describe("PROBE-PLAN 结构化验活：瞬态失败复测（仅 1 次、总 2 次、需再次 fetch）", () => {
+  it("首试 network 异常（fetch reject）→ 复测成功 → 通过，GET 共 2 次", async () => {
+    const { fetchImpl, getCalls } = scriptedFetch([
+      () => {
+        throw new Error("The operation was aborted");
+      },
+      () => audio206(),
+    ]);
+    const detail = await verifyUrlLiveDetailed("https://cdn.test/song.mp3", fetchImpl);
+    expect(detail.ok).toBe(true);
+    expect(detail.retried).toBe(true);
+    expect(getCalls()).toBe(2);
+    expect(detail.attempts?.filter((a) => a.phase === "RANGE")).toHaveLength(2);
+    expect(detail.attempts?.[1]).toMatchObject({ retryIndex: 0, outcome: "network", status: null, transient: true });
+    expect(detail.attempts?.[2]).toMatchObject({ retryIndex: 1, outcome: "accepted", status: 206, kind: "mp3" });
+  });
+
+  it("首试 502（5xx）→ 复测 206 + ID3 → 通过", async () => {
+    const { fetchImpl, getCalls } = scriptedFetch([
+      () => new Response(null, { status: 502 }),
+      () => audio206(),
+    ]);
+    const detail = await verifyUrlLiveDetailed("https://cdn.test/song.mp3", fetchImpl);
+    expect(detail.ok).toBe(true);
+    expect(detail.retried).toBe(true);
+    expect(getCalls()).toBe(2);
+  });
+
+  it("首试 429 → 复测 206 → 通过", async () => {
+    const { fetchImpl, getCalls } = scriptedFetch([
+      () => new Response(null, { status: 429, headers: { "Retry-After": "1" } }),
+      () => audio206(),
+    ]);
+    const detail = await verifyUrlLiveDetailed("https://cdn.test/song.mp3", fetchImpl);
+    expect(detail.ok).toBe(true);
+    expect(getCalls()).toBe(2);
+  });
+
+  it("空体 200 → 复测成功 → 通过（短体/空体视为瞬态）", async () => {
+    const { fetchImpl, getCalls } = scriptedFetch([
+      () => new Response(new ArrayBuffer(0), { status: 206, headers: { "Content-Range": "bytes 0-0/5201314" } }),
+      () => audio206(),
+    ]);
+    const detail = await verifyUrlLiveDetailed("https://cdn.test/song.mp3", fetchImpl);
+    expect(detail.ok).toBe(true);
+    expect(getCalls()).toBe(2);
+  });
+
+  it("复测仍失败（两次 timeout）→ 拒绝且 GET 共 2 次（失败结果不被缓存吞掉）", async () => {
+    let getCalls = 0;
+    const fetchImpl = makeFetch((_url, init) => {
+      if (init?.method !== "GET") {
+        return Promise.resolve(new Response(null, { status: 502 }));
+      }
+      getCalls += 1;
+      return new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        if (signal) {
+          signal.addEventListener("abort", () => reject(new Error("The operation was aborted")));
+        }
+      });
+    });
+    const detail = await verifyUrlLiveDetailed("https://cdn.test/slow.mp3", fetchImpl);
+    expect(detail.ok).toBe(false);
+    expect(detail.retried).toBe(true);
+    expect(getCalls).toBe(2);
+  });
+
+  it("复测被共享预算关闭（timeoutMs 极小）→ 不发第二次请求", async () => {
+    const { fetchImpl, getCalls } = scriptedFetch([() => new Response(null, { status: 502 })]);
+    const config = defaultLivenessConfig(fetchImpl);
+    // timeoutMs=0：初次预算耗尽（HEAD 后即无首试窗口），任何情况下都不得发起 Range 请求
+    const detail = await verifyUrlLiveDetailed("https://cdn.test/song.mp3", fetchImpl, config, 0);
+    expect(detail.ok).toBe(false);
+    expect(getCalls()).toBe(0);
+  });
+});
+
+describe("PROBE-PLAN 结构化验活：确定性失败立即拒绝（不重试）", () => {
+  it("首试 HTML 200 → 拒绝且 GET 仅 1 次（确定性非音频）", async () => {
+    const { fetchImpl, getCalls } = scriptedFetch([
+      () =>
+        new Response(HTML, {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        }),
+      () => audio206(),
+    ]);
+    const detail = await verifyUrlLiveDetailed("https://cdn.test/outer", fetchImpl);
+    expect(detail.ok).toBe(false);
+    expect(detail.retried).toBe(false);
+    expect(getCalls()).toBe(1);
+    const range = detail.attempts?.filter((a) => a.phase === "RANGE")[0];
+    expect(range).toMatchObject({ outcome: "non_audio", transient: false, bodyPrefix: "<", status: 200 });
+  });
+
+  it("网易 outer 假链：200 → 302 → music.163.com/404 HTML → 拒绝且不重试", async () => {
+    let getCalls = 0;
+    const fetchImpl = makeFetch((_url, init) => {
+      if (init?.method !== "GET") {
+        return Promise.resolve(new Response(null, { status: 200 }));
+      }
+      getCalls += 1;
+      const response = new Response(HTML, {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      });
+      // 模拟 redirect follow 后的最终响应：url 落在 music.163.com/404
+      Object.defineProperty(response, "url", { value: "https://music.163.com/404" });
+      return Promise.resolve(response);
+    });
+    const detail = await verifyUrlLiveDetailed("https://music.163.com/song/media/outer/url?id=186016", fetchImpl);
+    expect(detail.ok).toBe(false);
+    expect(detail.retried).toBe(false);
+    expect(getCalls).toBe(1);
+    const range = detail.attempts?.filter((a) => a.phase === "RANGE")[0];
+    expect(range).toMatchObject({ outcome: "non_audio", transient: false, redirected: true, finalHost: "music.163.com" });
+  });
+
+  it("明确 404/410 → 拒绝且不重试", async () => {
+    for (const status of [404, 410]) {
+      const { fetchImpl, getCalls } = scriptedFetch([() => new Response(null, { status })]);
+      const detail = await verifyUrlLiveDetailed("https://cdn.test/gone.mp3", fetchImpl);
+      expect(detail.ok).toBe(false);
+      expect(detail.retried).toBe(false);
+      expect(getCalls()).toBe(1);
+      expect(detail.attempts?.[1]).toMatchObject({ outcome: "http", transient: false, status });
+    }
+  });
+
+  it("JSON 非音频（200 + JSON 前缀）→ 拒绝且不重试", async () => {
+    const { fetchImpl, getCalls } = scriptedFetch([
+      () => new Response(JSON_BODY, { status: 200, headers: { "Content-Type": "application/json" } }),
+      () => audio206(),
+    ]);
+    const detail = await verifyUrlLiveDetailed("https://cdn.test/api", fetchImpl);
+    expect(detail.ok).toBe(false);
+    expect(detail.retried).toBe(false);
+    expect(getCalls()).toBe(1);
+    expect(detail.attempts?.[1]).toMatchObject({ outcome: "non_audio", transient: false, bodyPrefix: "{" });
+  });
+
+  it("200 但非 200/206 契约（204 空体）→ 确定性拒绝不重试", async () => {
+    const { fetchImpl, getCalls } = scriptedFetch([() => new Response(null, { status: 204 })]);
+    const detail = await verifyUrlLiveDetailed("https://cdn.test/empty", fetchImpl);
+    expect(detail.ok).toBe(false);
+    expect(detail.retried).toBe(false);
+    expect(getCalls()).toBe(1);
+    expect(detail.attempts?.[1]).toMatchObject({ outcome: "http", transient: false, status: 204 });
+  });
+
+  it("allowTransientRetry=false（网易 outer 兜底单次验活）→ 瞬态失败也不复测", async () => {
+    const { fetchImpl, getCalls } = scriptedFetch([() => new Response(null, { status: 502 })]);
+    const detail = await verifyUrlLiveDetailed("https://cdn.test/song.mp3", fetchImpl, undefined, undefined, {
+      allowTransientRetry: false,
+    });
+    expect(detail.ok).toBe(false);
+    expect(detail.retried).toBe(false);
+    expect(getCalls()).toBe(1);
+  });
+});
+
+describe("PROBE-PLAN 结构化验活：状态与字节安全边界", () => {
+  it("最终 200 音频魔数 + 缺失 Content-Type → 仍可通过（魔数终判）", async () => {
+    const { fetchImpl } = scriptedFetch([() => new Response(MP3, { status: 200 })]);
+    const detail = await verifyUrlLiveDetailed("https://cdn.test/song.mp3", fetchImpl);
+    expect(detail.ok).toBe(true);
+    expect(detail.kind).toBe("mp3");
+    expect(detail.attempts?.[1]).toMatchObject({ status: 200, contentType: null, outcome: "accepted" });
+  });
+
+  it("206 缺失 Content-Range → 拒绝（不重试）", async () => {
+    const { fetchImpl, getCalls } = scriptedFetch([
+      () => new Response(MP3, { status: 206, headers: { "Content-Type": "audio/mpeg" } }),
+      () => audio206(),
+    ]);
+    const detail = await verifyUrlLiveDetailed("https://cdn.test/song.mp3", fetchImpl);
+    expect(detail.ok).toBe(false);
+    expect(detail.retried).toBe(false);
+    expect(getCalls()).toBe(1);
+    expect(detail.attempts?.[1]).toMatchObject({ outcome: "non_audio", transient: false, status: 206 });
+  });
+
+  it("206 Content-Range 起点非 0 → 拒绝", async () => {
+    const { fetchImpl } = scriptedFetch([
+      () =>
+        new Response(MP3, {
+          status: 206,
+          headers: { "Content-Range": "bytes 100-104/5201314", "Content-Type": "audio/mpeg" },
+        }),
+    ]);
+    const detail = await verifyUrlLiveDetailed("https://cdn.test/song.mp3", fetchImpl);
+    expect(detail.ok).toBe(false);
+  });
+
+  it("206 + 正确 Content-Range + ID3 → 通过（kind=mp3，诊断字段齐全）", async () => {
+    const { fetchImpl } = scriptedFetch([() => audio206()]);
+    const detail = await verifyUrlLiveDetailed("https://cdn.test/song.mp3", fetchImpl);
+    expect(detail.ok).toBe(true);
+    const range = detail.attempts?.filter((a) => a.phase === "RANGE")[0];
+    expect(range).toMatchObject({
+      attempt: 1,
+      phase: "RANGE",
+      status: 206,
+      contentType: "audio/mpeg",
+      contentRange: "bytes 0-4/5201314",
+      bytesRead: MP3.length,
+      kind: "mp3",
+      outcome: "accepted",
+      transient: false,
+      retryIndex: 0,
+    });
+  });
+
+  it("CDN 忽略 Range 返回 200：音频魔数 + Content-Type 非 HTML → 允许", async () => {
+    const { fetchImpl } = scriptedFetch([
+      () => new Response(MP3, { status: 200, headers: { "Content-Type": "audio/mpeg" } }),
+    ]);
+    const detail = await verifyUrlLiveDetailed("https://cdn.test/song.mp3", fetchImpl);
+    expect(detail.ok).toBe(true);
+  });
+
+  it("CDN 忽略 Range 返回 200：魔数命中但 Content-Type 为 text/html → 拒绝", async () => {
+    const mp3LooksLikeHtml = new Uint8Array([0xff, 0xfb, 0x90, 0x00, 0x3c, 0x68, 0x74, 0x6d, 0x6c, 0x3e]);
+    const { fetchImpl, getCalls } = scriptedFetch([
+      () => new Response(mp3LooksLikeHtml, { status: 200, headers: { "Content-Type": "text/html" } }),
+      () => audio206(),
+    ]);
+    const detail = await verifyUrlLiveDetailed("https://cdn.test/weird", fetchImpl);
+    expect(detail.ok).toBe(false);
+    expect(detail.retried).toBe(false);
+    expect(getCalls()).toBe(1);
+  });
+
+  it("最终 3xx（redirect follow 后仍 3xx，异常链）→ 状态契约拒绝", async () => {
+    const { fetchImpl, getCalls } = scriptedFetch([
+      () => new Response(null, { status: 302, headers: { Location: "https://cdn.test/elsewhere" } }),
+      () => audio206(),
+    ]);
+    const detail = await verifyUrlLiveDetailed("https://cdn.test/loop", fetchImpl);
+    expect(detail.ok).toBe(false);
+    expect(detail.retried).toBe(false);
+    expect(getCalls()).toBe(1);
+  });
+
+  it("m4a ftyp 头仅 4 字节可用时不误判（需 8 字节）", async () => {
+    const shortM4a = new Uint8Array([0, 0, 0, 8]);
+    const { fetchImpl } = scriptedFetch([
+      () => new Response(shortM4a, { status: 206, headers: { "Content-Range": "bytes 0-3/100" } }),
+    ]);
+    const detail = await verifyUrlLiveDetailed("https://cdn.test/song.m4a", fetchImpl);
+    // 4 字节不足以识别 ftyp → 非音频（短体瞬态），整体拒绝
+    expect(detail.ok).toBe(false);
+  });
+});
+
+describe("PROBE-PLAN 诊断字段（formatProbeAttemptLines / onLivenessAttempts）", () => {
+  it("formatProbeAttemptLines：每条 Range 尝试一行（最多 2 条），含 attempt/status/kind/outcome/retry", async () => {
+    const attempts: ProbeAttempt[] = [
+      {
+        attempt: 0, phase: "HEAD", elapsedMs: 3, status: null, contentType: null, contentRange: null,
+        contentLength: null, bytesRead: 0, kind: null, redirected: false, finalHost: null,
+        bodyPrefix: null, outcome: "http", transient: false, retryIndex: 0,
+      },
+      {
+        attempt: 1, phase: "RANGE", elapsedMs: 12, status: 206, contentType: "audio/mpeg",
+        contentRange: "bytes 0-4/5201314", contentLength: null, bytesRead: 5, kind: "mp3",
+        redirected: false, finalHost: "m701.music.126.net", bodyPrefix: null,
+        outcome: "accepted", transient: false, retryIndex: 0,
+      },
+    ];
+    const lines = formatProbeAttemptLines(attempts);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("[LX] 验活探测 #1");
+    expect(lines[0]).toContain("phase=RANGE");
+    expect(lines[0]).toContain("status=206");
+    expect(lines[0]).toContain("ct=audio/mpeg");
+    expect(lines[0]).toContain("read=5");
+    expect(lines[0]).toContain("kind=mp3");
+    expect(lines[0]).toContain("outcome=accepted");
+    expect(lines[0]).toContain("retry=0");
+  });
+
+  it("onLivenessAttempts：fetchLxUrl 成功路径也带回验活探测摘要", async () => {
+    const directUrl = "http://yinyue.haitangw.net/wy/wy.php?type=mp3&id=186016&level=exhigh";
+    const attemptsHolder: { attempts: ProbeAttempt[] | null } = { attempts: null };
+    const fetchImpl = makeFetch((url) => new Response(MP3, { status: 200 }));
+    void directUrl;
+    const url = await fetchLxUrl({
+      platform: "wy",
+      musicInfo: { id: "186016" },
+      quality: "320k",
+      env: {},
+      fetchImpl,
+      log: () => {},
+      onLivenessAttempts: (attempts) => {
+        attemptsHolder.attempts = attempts;
+      },
+    });
+    expect(url).toBeTruthy();
+    expect(attemptsHolder.attempts).not.toBeNull();
+    const rangeAttempts = (attemptsHolder.attempts ?? []).filter((a) => a.phase === "RANGE");
+    expect(rangeAttempts.length).toBeGreaterThanOrEqual(1);
+    expect(rangeAttempts[0].outcome).toBe("accepted");
+  });
+});
+
 describe("detectAudioKind 音频魔数识别（FIX-PLAN P1 Level 3）", () => {
   const buf = (bytes: number[]) => new Uint8Array(bytes).buffer;
   const enc = (text: string) => new TextEncoder().encode(text).buffer as ArrayBuffer;
@@ -247,7 +589,12 @@ describe("defaultLivenessConfig byteCheck（Level 3 编排）", () => {
         method: init?.method,
         range: (init?.headers as Record<string, string>)?.Range,
       });
-      return Promise.resolve(new Response(init?.method === "GET" ? mp3 : null, { status: init?.method === "GET" ? 206 : 502 }));
+      return Promise.resolve(
+        new Response(init?.method === "GET" ? mp3 : null, {
+          status: init?.method === "GET" ? 206 : 502,
+          headers: init?.method === "GET" ? { "Content-Range": "bytes 0-4/5201314" } : undefined,
+        })
+      );
     });
     const config = defaultLivenessConfig(fetchImpl);
     expect(await verifyUrlLive("https://cdn.test/a.mp3", fetchImpl, config)).toBe(true);
@@ -295,7 +642,12 @@ describe("defaultLivenessConfig byteCheck（Level 3 编排）", () => {
       },
     });
     const fetchImpl = makeFetch((_url, init) =>
-      Promise.resolve(new Response(init?.method === "GET" ? stream : null, { status: init?.method === "GET" ? 206 : 502 }))
+      Promise.resolve(
+        new Response(init?.method === "GET" ? stream : null, {
+          status: init?.method === "GET" ? 206 : 502,
+          headers: init?.method === "GET" ? { "Content-Range": "bytes 0-4095/99999999" } : undefined,
+        })
+      )
     );
     const config = defaultLivenessConfig(fetchImpl);
     const result = await verifyUrlLive("https://cdn.test/big.mp3", fetchImpl, config);
