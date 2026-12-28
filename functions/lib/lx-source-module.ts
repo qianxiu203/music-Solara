@@ -7,7 +7,7 @@
  *      并 send('inited', { status: true, sources })。
  *
  * 约束：源脚本文件以固定版本随仓库发布，除 2026-12-28 按 NOGD 方案移除
- * gd（GDStudio）后端外不改其余内容；升级版本时下载新文件
+ * gd（GDStudio）后端与 fishApi（FishApi，经 GD 音乐台域名取链）后端外不改其余内容；升级版本时下载新文件
  * （带版本号命名）→ 审查 → 在此登记 import → 更新 lx-source-wrapper.ts 的 LX_SOURCES。
  */
 import "./lx-shim-singleton";

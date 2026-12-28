@@ -9,7 +9,7 @@
  *   单例垫片先注入 globalThis.lx，源脚本顶层注册 handler 并 send inited。
  *   每次调用在单例垫片上按请求配置钳制/日志（configure），多预算并发由垫片兜底。
  * - 竞速与超时：源脚本内部按平台固定顺序串行尝试后端（官方脚本除 2026-12-28 按
- *   NOGD 方案移除 gd/GDStudio 后端外不做改动），
+ *   NOGD 方案移除 gd/GDStudio 后端与 fishApi（经 GD 音乐台域名取链）后端外不做改动），
  *   垫片将单请求超时钳制到 BACKEND_TIMEOUT_MS，并对整次调用施加 TOTAL_TIMEOUT_MS
  *   总预算（超时 fail-fast 剩余后端），Promise.race 兜底外层超时。
  * - Worker 侧验活：返回 URL 经 Level1 HEAD → Level2 Range(4KB) + 音频魔数校验后才返回给前端。
