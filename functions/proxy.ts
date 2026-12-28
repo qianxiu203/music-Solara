@@ -2,8 +2,8 @@ import {
   fetchLxUrl,
   formatProbeAttemptLines,
   isLxEnabled,
+  resolveSourceKey,
   verifyUrlLiveDetailed,
-  DEFAULT_LX_SOURCE,
 } from "./lib/lx-source-wrapper";
 import { mapGdToLxMusicInfo, mapQualityToLx } from "./lib/song-id-mapper";
 import { createDiagCollector, compactDiagLines, type DiagLog } from "./lib/diag";
@@ -24,6 +24,9 @@ const AUDIO_HOST_RULES: Array<{ pattern: RegExp; referer: string }> = [
   { pattern: /(^|\.)hdslb\.com$/i, referer: "https://www.bilibili.com/" },
   { pattern: /(^|\.)akamaized\.net$/i, referer: "https://www.bilibili.com/" },
   { pattern: /(^|\.)joox\.com$/i, referer: "https://www.joox.com/" },
+  // allinone 网易侧直链域名（m70x/m801 等 CDN host 均为 *.music.126.net），
+  // 网易 CDN 对无 Referer 的外链请求可能 403
+  { pattern: /(^|\.)music\.126\.net$/i, referer: "https://music.163.com/" },
 ];
 
 const STABLE_SOURCES = new Set(["netease", "joox", "bilibili"]);
@@ -158,7 +161,9 @@ async function proxyUrlViaLxSource(
   diag(`[LX] 尝试获取播放链接 (platform=${musicInfo.platform}, quality=${lxQuality}, id=${id})`);
 
   const liveUrl = await fetchLxUrl({
-    sourceKey: DEFAULT_LX_SOURCE,
+    // ALLINONE 方案 5.4：LX_SOURCE 环境变量选择源（默认 pdone_allinone，
+    // 未知值在 isLxEnabled 已安全禁用，不会走到这里）
+    sourceKey: resolveSourceKey(env) || undefined,
     platform: musicInfo.platform,
     musicInfo,
     quality: lxQuality,

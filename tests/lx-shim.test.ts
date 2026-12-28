@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { LxShim, createLxShim, md5Hex, EVENT_NAMES } from "../functions/lib/lx-shim";
-import { createHash } from "node:crypto";
+import { LxShim, createLxShim, md5Hex, EVENT_NAMES, aes128EcbEncrypt } from "../functions/lib/lx-shim";
+import { createCipheriv, createHash } from "node:crypto";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -307,5 +307,44 @@ describe("LxShim.utils", () => {
       utils: { crypto: { md5: (v: string) => string } };
     };
     expect(api.utils.crypto.md5("test")).toBe(createHash("md5").update("test").digest("hex"));
+  });
+
+  it("utils.buffer.bufToString 支持 hex（allinone wy eapi 用）", () => {
+    const shim = new LxShim(async () => jsonResponse({}));
+    const api = shim.api as unknown as {
+      utils: { buffer: { bufToString: (b: Uint8Array, e?: string) => string } };
+    };
+    expect(api.utils.buffer.bufToString(new Uint8Array([0xde, 0xad, 0x00, 0x01]), "hex")).toBe("dead0001");
+  });
+});
+
+describe("aes128EcbEncrypt（allinone wy 官方 eapi 依赖）", () => {
+  it("FIPS-197 附录 C.1 单块向量命中", () => {
+    // key=000102…0f, plain=00112233…ff → 69c4e0d86a7b0430d8cdb78070b4c55a
+    const key = Uint8Array.from({ length: 16 }, (_, i) => i);
+    const plain = Uint8Array.from({ length: 16 }, (_, i) => i * 0x11);
+    const out = aes128EcbEncrypt(plain, key);
+    expect(out.length).toBe(32); // 1 块密文 + 1 块 PKCS7 填充（0x10 × 16）
+    expect(
+      Array.from(out.slice(0, 16))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("")
+    ).toBe("69c4e0d86a7b0430d8cdb78070b4c55a");
+  });
+
+  it("多块数据与 Node createCipheriv(aes-128-ecb, PKCS7) 逐字节一致", () => {
+    const key = Buffer.from("e82ckenh8dichen8", "utf8"); // 网易 eapi 固定密钥
+    const plain = Buffer.from(
+      'nobody/api/song/enhance/player/url/use{"ids":"[190072]"}md5forencrypt-36cd479b6b5-xxxx',
+      "utf8"
+    );
+    const cipher = createCipheriv("aes-128-ecb", key, null);
+    const expected = Buffer.concat([cipher.update(plain), cipher.final()]);
+    const out = aes128EcbEncrypt(new Uint8Array(plain), new Uint8Array(key));
+    expect(Buffer.from(out).toString("hex")).toBe(expected.toString("hex"));
+  });
+
+  it("非 16 字节密钥拒绝", () => {
+    expect(() => aes128EcbEncrypt(new Uint8Array(4), new Uint8Array(15))).toThrow("16 字节");
   });
 });

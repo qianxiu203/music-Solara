@@ -15,7 +15,10 @@ import { fileURLToPath } from "node:url";
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const libDir = join(scriptDir, "..", "functions", "lib");
 
-const SOURCE_FILES = ["lx-source-jiaru1-yinyueyuan-v1.0.5-20261214.js"];
+const SOURCE_FILES = [
+  "lx-source-jiaru1-yinyueyuan-v1.0.5-20261214.js",
+  "lx-source-pdone-allinone-v1.0.0-20261228.js",
+];
 
 const entries = SOURCE_FILES.map((fileName) => {
   const content = readFileSync(join(libDir, fileName), "utf8");

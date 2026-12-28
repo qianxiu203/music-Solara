@@ -533,6 +533,7 @@ describe("PROBE-PLAN 诊断字段（formatProbeAttemptLines / onLivenessAttempts
     const fetchImpl = makeFetch((url) => new Response(MP3, { status: 200 }));
     void directUrl;
     const url = await fetchLxUrl({
+      sourceKey: "jiaru1_yinyueyuan",
       platform: "wy",
       musicInfo: { id: "186016" },
       quality: "320k",
@@ -668,6 +669,7 @@ describe("fetchLxUrl 端到端（真实源脚本 + 桩后端）", () => {
     });
 
     const url = await fetchLxUrl({
+      sourceKey: "jiaru1_yinyueyuan",
       platform: "wy",
       musicInfo: { id: "186016", songmid: "186016", songId: "186016", rid: "186016", hash: "186016", copyrightId: "186016" },
       quality: "320k",
@@ -681,6 +683,7 @@ describe("fetchLxUrl 端到端（真实源脚本 + 桩后端）", () => {
   it("全部后端失败 → null（降级 GD 由调用方处理）", async () => {
     const fetchImpl = makeFetch(() => new Response("error", { status: 502 }));
     const url = await fetchLxUrl({
+      sourceKey: "jiaru1_yinyueyuan",
       platform: "wy",
       musicInfo: { id: "186016" },
       quality: "320k",
@@ -695,6 +698,7 @@ describe("fetchLxUrl 端到端（真实源脚本 + 桩后端）", () => {
     // 直接注入一个总是返回直链的场景：wy 的 longqing/长青直链在所有 API 后端失败后返回
     const fetchImpl = makeFetch(() => new Response(null, { status: 502 }));
     const url = await fetchLxUrl({
+      sourceKey: "jiaru1_yinyueyuan",
       platform: "wy",
       musicInfo: { id: "186016" },
       quality: "320k",
@@ -718,6 +722,7 @@ describe("预算控制（并行竞速替代：钳制 + 总预算）", () => {
     );
     const start = Date.now();
     const url = await fetchLxUrl({
+      sourceKey: "jiaru1_yinyueyuan",
       platform: "wy",
       musicInfo: { id: "186016" },
       quality: "320k",
@@ -744,6 +749,7 @@ describe("P0 预算常量（FIX2-PLAN：总预算放宽到 6500ms 覆盖链头�
     const fetchImpl = makeFetch(() => new Promise<Response>(() => {}));
     const start = Date.now();
     const url = await fetchLxUrl({
+      sourceKey: "jiaru1_yinyueyuan",
       platform: "wy",
       musicInfo: { id: "186016" },
       quality: "320k",
@@ -767,6 +773,7 @@ describe("P0 后端观测日志（[LX] 后端请求 host ✓/✗ 与请求统计
       return new Response(mp3Bytes, { status: 200 });
     });
     const url = await fetchLxUrl({
+      sourceKey: "jiaru1_yinyueyuan",
       platform: "wy",
       musicInfo: { id: "186016", songmid: "186016", songId: "186016", rid: "186016", hash: "186016", copyrightId: "186016" },
       quality: "320k",
@@ -785,6 +792,7 @@ describe("P0 后端观测日志（[LX] 后端请求 host ✓/✗ 与请求统计
     const logs: string[] = [];
     const fetchImpl = makeFetch(() => new Response("err", { status: 503 }));
     await fetchLxUrl({
+      sourceKey: "jiaru1_yinyueyuan",
       platform: "wy",
       musicInfo: { id: "186016" },
       quality: "320k",
@@ -808,6 +816,7 @@ describe("P1 验活日志（区分状态通过与魔数拒绝）", () => {
       Promise.resolve(new Response(init?.method === "GET" ? html : null, { status: init?.method === "GET" ? 200 : 502 }))
     );
     const url = await fetchLxUrl({
+      sourceKey: "jiaru1_yinyueyuan",
       platform: "wy",
       musicInfo: { id: "186016" },
       quality: "320k",
@@ -836,6 +845,7 @@ describe("P0 诊断（FIX2-PLAN）：结果样本与验活细分", () => {
       return new Response(mp3Bytes, { status: 200 });
     });
     const url = await fetchLxUrl({
+      sourceKey: "jiaru1_yinyueyuan",
       platform: "wy",
       musicInfo: { id: "186016" },
       quality: "320k",
@@ -862,6 +872,7 @@ describe("P0 诊断（FIX2-PLAN）：结果样本与验活细分", () => {
       });
     });
     const url = await fetchLxUrl({
+      sourceKey: "jiaru1_yinyueyuan",
       platform: "wy",
       musicInfo: { id: "186016" },
       quality: "320k",

@@ -11,8 +11,13 @@
  * 隔离性变化（如实记录）：旧 new Function 沙箱里脚本只见 { lx }，模块化执行后脚本
  * 与宿主共享同一 isolate 全局（可触达 fetch 等）。源脚本为仓库内固定版本、构建期审查，
  * 网络行为仍以 lx.request 为主（垫片可审计）。
+ *
+ * ALLINONE 方案（2026-12-28）起，pdone allinone 源经 lx-shim-pdone-singleton.ts
+ * 复用本实例（module exports 标记识别），两个固定版本源共存互斥，回滚靠 wrapper
+ * 按 LX_SOURCES key 切换，不需要删除或覆盖任何一方。
  */
 import { createLxShim, type LxShim } from "./lx-shim";
+import { JIARU_SOURCE_KEY } from "./lx-source-keys";
 
 export const lxSourceShim: LxShim = createLxShim(fetch.bind(globalThis), {
   // 模块初始化期（configure 之前）源脚本会发出两次预热请求（lerd init.conf、星海令牌），
@@ -22,4 +27,7 @@ export const lxSourceShim: LxShim = createLxShim(fetch.bind(globalThis), {
 });
 
 // 模块顶层注入：源脚本顶层 `globalThis['lx']` 读取发生在此之后（import 顺序保证）
-(globalThis as { lx?: unknown }).lx = lxSourceShim.api;
+const jiaru1Api = lxSourceShim.api;
+(globalThis as { lx?: unknown }).lx = jiaru1Api;
+lxSourceShim.activeSourceKey = JIARU_SOURCE_KEY;
+export { jiaru1Api };

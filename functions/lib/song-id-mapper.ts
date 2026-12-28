@@ -1,18 +1,27 @@
 /**
- * GD 搜索结果 → LX musicInfo 映射（PLAN.md 2.6 / 3.1.3，FIX-PLAN 2.4 P2）
+ * GD 搜索结果 → LX musicInfo 映射（PLAN.md 2.6 / 3.1.3，FIX-PLAN 2.4 P2，ALLINONE 方案 5.2）
  *
  * 实测（探路 + v1.0.5 脚本探针 + Proxy get-trap 探测）确认的映射仅两类：
  *   netease → wy（数字 id 原样透传）
  *   kuwo    → kw（数字 rid 原样透传）
- * 探针显示源脚本对各平台按序读取 musicInfo 的 songmid/hash/albumId/songId/copyrightId
- * 等别名字段（getIdByFields 取第一个非空值），垫片统一填充同一 ID 值即可覆盖。
  *
+ * pdone allinone v1.0.0 换源后按其 src/util.js normalizeMusicInfo/primarySongKey 复核
+ * （commit d078706ccc26956d9141044c6e5195ba8e833958）：
+ *   wy：songmid ← songmid/songId/songid/mid/id（首非空），wy 专属回退 firstText(id)；
+ *   kw：rid ← rid/songmid/id 并 strip `${source}_` 前缀 + 去 MUSIC_ 前缀（allinone 自己也剥，
+ *       与 normalizeKuwoRid 双重冗余无害），kuwo.js 用 ids.rid || ids.songmid；
+ *   kg：hash ← hash 字段，回退 songmid/id（hyw.js: id = ids.hash || ids.songmid）；
+ *   mg：copyrightId ← copyrightId/copyrightid，回退 songmid/id（xinghai.js mg 走 copyrightId）；
+ *   tx：songmid ← songmid/songId/songid/mid/id，tx.js 回退 strMediaMid/songId。
+ *   各平台 ID 字段别名读取互不干扰（firstText 按序取首个非空字符串），垫片统一填充
+ *   同一 ID 值到全部别名字段即可覆盖；albumId 独立读取（albumId/albumid/album_id），
+ *   垫片不再用主 ID 冒充（避免污染）。
  * kw 专修（FIX-PLAN 1.4/2.4）：GD 的 kuwo ID 可能带 MUSICRID_/kw_ 等前缀或 URL 形态，
  * 部分后端（酷我官方 kuwo.cn/api/v1/music/url）要求纯数字 rid，前缀会导致必然 404；
- * normalizeKuwoRid 提取首个 ≥4 位数字段。FIX-PLAN 2.4 建议的"含字母 url_id 优先"启发式
- * 与上述实测冲突（酷我 rid 恒为数字），不予采纳。
+ * normalizeKuwoRid 提取首个 ≥4 位数字段。
  * joox / bilibili 无对应 LX 平台 → 不映射，直接走 GD 降级。
- * tx/kg/mg 为待实测项：ID 透传 + 全字段填充，失败自动降级 GD。
+ * tx/kg/mg 的「源平台 ↔ LX 平台代号」对应仍属 TENTATIVE（GD 搜索侧 ID 是否有效未实测），
+ * 但字段读取规则已按 allinone src 核实；失败自动降级 GD。
  */
 
 export interface GdSearchResult {
@@ -141,7 +150,8 @@ export function mapGdToLxMusicInfo(gdSong: GdSearchResult): LxMusicInfo | null {
     musicId: primaryId,
     hash: primaryId,
     copyrightId: primaryId,
-    albumId: primaryId,
+    // allinone 独立读取 albumId（albumId/albumid/album_id 首非空），GD 搜索结果没有
+    // 可信 albumId，留空避免用主 ID 冒充导致 KG/网易侧 album 级请求误取
     name: gdSong.name || "",
     singer: joinArtist(gdSong.artist),
     platform,

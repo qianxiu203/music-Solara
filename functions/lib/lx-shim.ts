@@ -4,7 +4,10 @@
  * 模拟洛雪宿主注入的 globalThis.lx 接口（on/send/request/EVENT_NAMES/version/env/utils）。
  * 网络请求统一走传入的 fetchImpl（Worker 环境即全局 fetch），保证源脚本网络行为可审计。
  *
- * request 契约（按 yinyueyuan v1.0.5 实测校准）：
+ * request 契约（按 yinyueyuan v1.0.5 实测校准；ALLINONE 方案对 pdone allinone v1.0.0
+ * 的 src/http.js 逐行核验为同一契约：lx.request(url, options, callback) 位置签名，
+ * callback(error, { statusCode, body, headers? })，body 恒为字符串，脚本自行 JSON 解析；
+ * 脚本读取返回值仅当作 abort 函数（typeof 判断），垫片返回 Promise 会被安全跳过）：
  *   lx.request(url, { method?, timeout?, headers?, body? }, callback)
  *   callback(error, { statusCode, body, headers? })   // body 恒为字符串，脚本自行解析
  *
@@ -12,6 +15,11 @@
  *   lx.on('request', ({ action, source, info }) => Promise<url 字符串 | { url }>)
  *   脚本的 getMusicUrl 直接 return 纯 URL 字符串；handleMusicUrlRequest
  *   将两种返回形状统一归一为 { url }，宿主（wrapper/proxy.ts）只消费 { url }。
+ *
+ * 多源注册（ALLINONE 方案 5.3/5.4）：同一垫片实例可被多个固定版本源脚本顶层
+ * registerSource 登记（jiaru1 旧源 + pdone allinone 新源，回滚需要双入口并存）；
+ * requestHandler getter 仍返回"当前活动源"的 handler（defaultSourceKey 或最新注册），
+ * handleMusicUrlRequest 按 activeSourceKey 消费，保证按 sourceKey 精确路由。
  *
  * 超时控制（PLAN.md 2.4.1）：
  * - 源脚本每个后端请求自带 timeout=5000；垫片将其钳制到 maxRequestTimeoutMs（默认 2s），
@@ -63,7 +71,23 @@ export interface LxShimOptions {
 }
 
 export class LxShim {
+  /** 当前活动源（LX_SOURCES key）与按源登记的 handler/inited（多源注册） */
+  activeSourceKey: string | null = null;
+  private readonly sourceRegistry = new Map<
+    string,
+    {
+      requestHandler: LxRequestHandler;
+      initedPayload: LxShim["initedPayload"];
+      registeredAt: number;
+    }
+  >();
+  /** 最新一次 on('request') 登记（单源脚本的直接赋值语义保持不变） */
   requestHandler: LxRequestHandler | null = null;
+  /**
+   * 源脚本在 on('request') 之前 send('inited') 时的暂存（ALLINONE 方案 5.3）：
+   * 登记 handler 时由 registerSource 收养，避免 inited 丢失。
+   */
+  private readonly pendingInited = new Map<string, LxShim["initedPayload"]>();
   initedPayload: {
     status?: boolean;
     sources?: Record<string, { name?: string; actions?: string[]; qualitys?: string[] }>;
@@ -152,7 +176,7 @@ export class LxShim {
 
   /** 注入源脚本沙箱的 lx 对象 */
   get api(): Record<string, unknown> {
-    return {
+    const api: Record<string, unknown> = {
       version: "2.0.0",
       env: "web",
       EVENT_NAMES,
@@ -166,30 +190,83 @@ export class LxShim {
       utils: {
         crypto: {
           md5: (value: string) => md5Hex(value),
+          // allinone v1.0.0 网易官方 eapi 后端使用（src/providers/wy.js buildWyEapi）
+          aesEncrypt: (value: string, algorithm: string, key: string) =>
+            aesEcbEncryptToBytes(value, algorithm, key),
         },
         buffer: {
           from: (value: string, encoding?: string) =>
             encoding === "base64" ? bytesFromBase64(value) : utf8Bytes(value),
           bufToString: (buf: Uint8Array, encoding?: string) =>
-            encoding === "base64" ? bytesToBase64(buf) : bytesToUtf8(buf),
+            encoding === "base64"
+              ? bytesToBase64(buf)
+              : encoding === "hex"
+                ? bytesToHex(buf)
+                : bytesToUtf8(buf),
         },
       },
     };
+    // api 是每次访问新建的普通对象；挂非枚举标记，供后加载的源模块（lx-shim-pdone-singleton）
+    // 识别并复用同一垫片实例，避免双实例双登记
+    Object.defineProperty(api, "__lxShimInstance", { value: this, enumerable: false });
+    return api;
   }
 
   on(event: string, handler: LxRequestHandler | LxEventHandler): void {
     if (event === EVENT_NAMES.request) {
-      this.requestHandler = handler as LxRequestHandler;
+      const requestHandler = handler as LxRequestHandler;
+      // 源脚本顶层执行期间归属由 singleton 模块切换（activeSourceKey）；
+      // 未知归属（直接调用垫片、旧测试）落入 "__default__" 槽位
+      this.registerSource(this.activeSourceKey || "__default__", requestHandler);
+      this.requestHandler = requestHandler;
       return;
     }
     (this.eventHandlers[event] ||= []).push(handler as LxEventHandler);
   }
 
+  /**
+   * 多源登记（ALLINONE 方案 5.3）：静态模块按 sourceKey 归属源脚本
+   * 顶层执行期间发出的 on('request')/send('inited', ...)。
+   * 同 key 重复执行（热重载/测试重复 import）以最后一次为准；未知 key 的
+   * 顶层执行落入 "__default__" 槽位，行为与旧单源语义一致。
+   */
+  registerSource(sourceKey: string, handler: LxRequestHandler): void {
+    // 收养暂存的 inited（源脚本先 send('inited') 后 on('request') 的顺序）
+    const initedPayload = this.pendingInited.get(sourceKey) ?? this.sourceRegistry.get(sourceKey)?.initedPayload ?? this.initedPayload;
+    this.sourceRegistry.set(sourceKey, {
+      requestHandler: handler,
+      initedPayload,
+      registeredAt: Date.now(),
+    });
+    this.pendingInited.delete(sourceKey);
+  }
+
+  /** 按 LX_SOURCES key 取已登记源（未登记返回 null） */
+  getSourceRegistration(sourceKey: string): { requestHandler: LxRequestHandler; initedPayload: LxShim["initedPayload"] } | null {
+    const entry = this.sourceRegistry.get(sourceKey);
+    if (!entry) {
+      return null;
+    }
+    return { requestHandler: entry.requestHandler, initedPayload: entry.initedPayload };
+  }
+
   send(event: string, data: unknown): void {
     if (event === EVENT_NAMES.inited) {
-      this.initedPayload = data as LxShim["initedPayload"];
+      const payload = data as LxShim["initedPayload"];
+      this.initedPayload = payload;
+      // 按 top-level 执行归属登记（wrapper 按双源 key 精确激活）
+      const key = this.activeSourceKey || "__default__";
+      if (this.sourceRegistry.has(key)) {
+        this.sourceRegistry.set(key, {
+          ...this.sourceRegistry.get(key)!,
+          initedPayload: payload,
+        });
+      } else {
+        // on('request') 未到：暂存，registerSource 收养
+        this.pendingInited.set(key, payload);
+      }
       this.log(
-        `[LX] 源初始化完成，平台: ${Object.keys(this.initedPayload?.sources || {}).join(",") || "无"}`
+        `[LX] 源初始化完成，平台: ${Object.keys(payload?.sources || {}).join(",") || "无"}`
       );
     }
     // updateAlert 等其余事件在服务端无宿主接收，忽略
@@ -320,9 +397,6 @@ export class LxShim {
     quality: string,
     opts: { budgetMs?: number } = {}
   ): Promise<{ url: string }> {
-    if (!this.requestHandler) {
-      throw new Error("[LX] 源未初始化（缺少 request handler）");
-    }
     if (
       this.handlerBusy &&
       opts.budgetMs &&
@@ -340,7 +414,14 @@ export class LxShim {
     }
     this.handlerBusy = true;
     try {
-      const raw = await this.requestHandler({
+      // 多源路由：activeSourceKey 命中已登记源时用其 handler，否则用最新 on('request') 登记
+      const activeHandler =
+        (this.activeSourceKey && this.getSourceRegistration(this.activeSourceKey)?.requestHandler) ||
+        this.requestHandler;
+      if (!activeHandler) {
+        throw new Error("[LX] 源未初始化（缺少 request handler）");
+      }
+      const raw = await activeHandler({
         action: "musicUrl",
         source,
         info: { musicInfo, type: quality },
@@ -391,6 +472,12 @@ function bytesToBase64(buf: Uint8Array): string {
   let binary = "";
   for (const byte of buf) binary += String.fromCharCode(byte);
   return globalThis.btoa(binary);
+}
+
+function bytesToHex(buf: Uint8Array): string {
+  let hex = "";
+  for (const byte of buf) hex += byte.toString(16).padStart(2, "0");
+  return hex;
 }
 
 function toHex(bytes: Uint8Array): string {
@@ -472,4 +559,161 @@ export function md5Hex(input: string): string {
     out[index * 4 + 3] = (word >>> 24) & 0xff;
   });
   return toHex(out);
+}
+
+// ---------- AES-128-ECB（PKCS7）纯 JS 实现 ----------
+// allinone v1.0.0 网易官方 eapi 后端（src/providers/wy.js buildWyEapi）同步调用
+// utils.crypto.aesEncrypt；WebCrypto subtle 全异步且不支持 ECB，故用纯 JS 实现。
+// 仅实现取链所需的 AES-128 加密方向（encrypt-only），非对称/解密不涉及。
+
+function gf256Mul(a: number, b: number): number {
+  let result = 0;
+  for (let bit = 0; bit < 8; bit += 1) {
+    if (b & 1) {
+      result ^= a;
+    }
+    const highBit = a & 0x80;
+    a = (a << 1) & 0xff;
+    if (highBit) {
+      a ^= 0x1b;
+    }
+    b >>= 1;
+  }
+  return result;
+}
+
+/** AES S-box：GF(2^8) 乘法逆元 + 仿射变换程序化生成（避免手抄 256 项表的笔误） */
+const AES_SBOX = (() => {
+  const sbox = new Uint8Array(256);
+  // 0 无 GF(2^8) 乘法逆元：仿射变换作用于 0 得 0x63
+  sbox[0] = 0x63;
+  for (let value = 1; value < 256; value += 1) {
+    let inverse = 0;
+    for (let candidate = 1; candidate < 256; candidate += 1) {
+      if (gf256Mul(value, candidate) === 1) {
+        inverse = candidate;
+        break;
+      }
+    }
+    let transformed = 0;
+    for (let bit = 0; bit < 8; bit += 1) {
+      const bitValue =
+        ((inverse >> bit) & 1) ^
+        ((inverse >> ((bit + 4) % 8)) & 1) ^
+        ((inverse >> ((bit + 5) % 8)) & 1) ^
+        ((inverse >> ((bit + 6) % 8)) & 1) ^
+        ((inverse >> ((bit + 7) % 8)) & 1) ^
+        ((0x63 >> bit) & 1);
+      transformed |= bitValue << bit;
+    }
+    sbox[value] = transformed;
+  }
+  return sbox;
+})();
+
+const AES_RCON = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+
+/** AES-128 密钥扩展：11 组 16 字节轮密钥（rk[4c + r] = 第 c 字的 r 字节） */
+function aesExpandKey128(key: Uint8Array): Uint8Array[] {
+  const words = new Uint32Array(44);
+  for (let i = 0; i < 4; i += 1) {
+    words[i] = (key[4 * i] << 24) | (key[4 * i + 1] << 16) | (key[4 * i + 2] << 8) | key[4 * i + 3];
+  }
+  for (let i = 4; i < 44; i += 1) {
+    let temp = words[i - 1];
+    if (i % 4 === 0) {
+      temp = ((temp << 8) | (temp >>> 24)) >>> 0; // RotWord
+      temp =
+        ((AES_SBOX[(temp >>> 24) & 0xff] << 24) |
+          (AES_SBOX[(temp >>> 16) & 0xff] << 16) |
+          (AES_SBOX[(temp >>> 8) & 0xff] << 8) |
+          AES_SBOX[temp & 0xff]) >>>
+        0; // SubWord
+      temp = (temp ^ (AES_RCON[i / 4 - 1] << 24)) >>> 0;
+    }
+    words[i] = (words[i - 4] ^ temp) >>> 0;
+  }
+  const roundKeys: Uint8Array[] = [];
+  for (let round = 0; round < 11; round += 1) {
+    const rk = new Uint8Array(16);
+    for (let word = 0; word < 4; word += 1) {
+      const value = words[round * 4 + word];
+      rk[4 * word] = (value >>> 24) & 0xff;
+      rk[4 * word + 1] = (value >>> 16) & 0xff;
+      rk[4 * word + 2] = (value >>> 8) & 0xff;
+      rk[4 * word + 3] = value & 0xff;
+    }
+    roundKeys.push(rk);
+  }
+  return roundKeys;
+}
+
+function aesEncryptBlock(state: Uint8Array, roundKeys: Uint8Array[]): void {
+  const addRoundKey = (round: number) => {
+    for (let i = 0; i < 16; i += 1) {
+      state[i] ^= roundKeys[round][i];
+    }
+  };
+  const subBytes = () => {
+    for (let i = 0; i < 16; i += 1) {
+      state[i] = AES_SBOX[state[i]];
+    }
+  };
+  // 行 r 循环左移 r；flat 下标 i = r + 4c
+  const shiftRows = () => {
+    const original = state.slice();
+    for (let r = 1; r < 4; r += 1) {
+      for (let c = 0; c < 4; c += 1) {
+        state[r + 4 * c] = original[r + 4 * ((c + r) % 4)];
+      }
+    }
+  };
+  const mixColumns = () => {
+    for (let c = 0; c < 4; c += 1) {
+      const a0 = state[4 * c];
+      const a1 = state[4 * c + 1];
+      const a2 = state[4 * c + 2];
+      const a3 = state[4 * c + 3];
+      state[4 * c] = gf256Mul(a0, 2) ^ gf256Mul(a1, 3) ^ a2 ^ a3;
+      state[4 * c + 1] = a0 ^ gf256Mul(a1, 2) ^ gf256Mul(a2, 3) ^ a3;
+      state[4 * c + 2] = a0 ^ a1 ^ gf256Mul(a2, 2) ^ gf256Mul(a3, 3);
+      state[4 * c + 3] = gf256Mul(a0, 3) ^ a1 ^ a2 ^ gf256Mul(a3, 2);
+    }
+  };
+
+  addRoundKey(0);
+  for (let round = 1; round <= 9; round += 1) {
+    subBytes();
+    shiftRows();
+    mixColumns();
+    addRoundKey(round);
+  }
+  subBytes();
+  shiftRows();
+  addRoundKey(10);
+}
+
+/** AES-128-ECB + PKCS7 填充加密（eapi 签名用；仅支持 16 字节密钥） */
+export function aes128EcbEncrypt(plaintext: Uint8Array, key: Uint8Array): Uint8Array {
+  if (key.length !== 16) {
+    throw new Error("[LX] AES-128 密钥必须为 16 字节");
+  }
+  const roundKeys = aesExpandKey128(key);
+  const padLength = 16 - (plaintext.length % 16);
+  const padded = new Uint8Array(plaintext.length + padLength);
+  padded.set(plaintext);
+  padded.fill(padLength, plaintext.length);
+  for (let offset = 0; offset < padded.length; offset += 16) {
+    aesEncryptBlock(padded.subarray(offset, offset + 16), roundKeys);
+  }
+  return padded;
+}
+
+/** 垫片 utils.crypto.aesEncrypt 契约（LX 宿主签名：aesEncrypt(data, mode, key, iv)） */
+function aesEcbEncryptToBytes(data: string, mode: string, key: string): Uint8Array {
+  const normalizedMode = String(mode || "").toLowerCase();
+  if (normalizedMode !== "aes-128-ecb") {
+    throw new Error(`[LX] 不支持的加密模式: ${mode}`);
+  }
+  return aes128EcbEncrypt(utf8Bytes(String(data)), utf8Bytes(String(key)));
 }

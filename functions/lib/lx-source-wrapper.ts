@@ -16,30 +16,43 @@
  */
 
 import { type LxShim } from "./lx-shim";
+import { PDONE_SOURCE_KEY } from "./lx-source-keys";
 import { lxSourceShim } from "./lx-source-module";
 import { LX_SOURCE_FILES } from "./lx-source-embed";
 
-/** 模块化源脚本只加载一次（单例垫片）；失败不缓存拒绝，后续调用可重试并再次输出诊断 */
-let singletonLoad: Promise<LxShim> | null = null;
+/** 每源独立的模块加载缓存：同一 isolate 各源脚本只顶层执行一次（ESM 缓存保证幂等），
+ * 失败不缓存拒绝，后续调用可重试并再次输出诊断（回滚切换到另一源时按需加载对应入口） */
+const sourceModuleLoads = new Map<string, Promise<LxShim>>();
 
-function loadLxSourceModule(log: (message: string, ...rest: unknown[]) => void): Promise<LxShim> {
-  if (!singletonLoad) {
-    singletonLoad = (async () => {
-      const startedAt = Date.now();
-      try {
-        // lx-source-module 的 import 顺序保证：单例垫片先注入 globalThis.lx，
-        // 源脚本顶层随后执行（注册 handler + inited + 预热请求）
-        const mod = await import("./lx-source-module");
-        log(`[LX] 模块化源脚本顶层执行完成 (${Date.now() - startedAt}ms)`);
-        return mod.lxSourceShim;
-      } catch (error) {
-        log("[LX] 源脚本模块执行异常:", error);
-        singletonLoad = null;
-        throw error instanceof Error ? error : new Error(String(error));
-      }
-    })();
+function loadLxSourceModule(
+  sourceKey: string,
+  log: (message: string, ...rest: unknown[]) => void
+): Promise<LxShim> {
+  const cached = sourceModuleLoads.get(sourceKey);
+  if (cached) {
+    return cached;
   }
-  return singletonLoad;
+  const load = (async () => {
+    const startedAt = Date.now();
+    try {
+      // 双源各自入口：module-pdone（pdone_allinone）与 module（jiaru1_yinyueyuan）
+      // 共享同一单例垫片实例（先到者创建，后到者经 api.__lxShimInstance 标记复用）；
+      // import 顺序保证：单例垫片先注入 globalThis.lx，源脚本顶层随后执行
+      // （注册 handler + inited + 预热请求）。
+      if (sourceKey === PDONE_SOURCE_KEY) {
+        const mod = await import("./lx-source-module-pdone");
+        return mod.pdoneSourceShim;
+      }
+      const mod = await import("./lx-source-module");
+      return mod.lxSourceShim;
+    } catch (error) {
+      log("[LX] 源脚本模块执行异常:", error);
+      sourceModuleLoads.delete(sourceKey);
+      throw error instanceof Error ? error : new Error(String(error));
+    }
+  })();
+  sourceModuleLoads.set(sourceKey, load);
+  return load;
 }
 
 export interface LxSourceEntry {
@@ -57,10 +70,31 @@ export const LX_SOURCES: Record<string, LxSourceEntry> = {
     supportedPlatforms: ["wy", "kw", "kg", "tx", "mg", "qs"],
     supportedQualities: ["128k", "320k", "flac", "flac24bit"],
   },
+  pdone_allinone: {
+    version: "v1.0.0-20261228",
+    file: "lx-source-pdone-allinone-v1.0.0-20261228.js",
+    supportedPlatforms: ["wy", "tx", "kw", "kg", "mg"],
+    supportedQualities: ["128k", "320k", "flac"],
+  },
 };
 
-export const DEFAULT_LX_SOURCE = "jiaru1_yinyueyuan";
+export const DEFAULT_LX_SOURCE = "pdone_allinone";
 export type SourceKey = keyof typeof LX_SOURCES;
+
+/**
+ * 环境变量 LX_SOURCE → 规范 sourceKey（ALLINONE 方案 5.4 回滚开关）。
+ * 未设置 → DEFAULT_LX_SOURCE；已知 key 大小写不敏感；未知 key → null。
+ * 未知 key 返回 null（上层安全禁用）而非静默回退默认源：回滚开关拼错时宁可不取链，
+ * 避免以为已回滚实际仍在用新源。
+ */
+export function resolveSourceKey(env: unknown): string | null {
+  const envObj = (env || {}) as Record<string, unknown>;
+  const raw = String(envObj.LX_SOURCE ?? "").trim().toLowerCase();
+  if (!raw) {
+    return DEFAULT_LX_SOURCE;
+  }
+  return raw in LX_SOURCES ? raw : null;
+}
 
 /** 配置（PLAN.md 2.4.1/2.4.2，可用环境变量覆盖）
  * FIX-PLAN P0 曾把总预算收紧到 3s；FIX2-PLAN 预览实测：wy 链头 5-6 个后端全死后端
@@ -82,7 +116,7 @@ export function getSourceInfo(sourceKey: string): LxSourceEntry | null {
   return LX_SOURCES[sourceKey] || null;
 }
 
-/** 环境变量开关：LX_ENABLE=false/0/off/no 或 LX_SOURCE=disabled 时快速禁用（PLAN 7.2.3） */
+/** 环境变量开关：LX_ENABLE=false/0/off/no、LX_SOURCE=disabled 或未知 LX_SOURCE 时禁用（PLAN 7.2.3） */
 export function isLxEnabled(env: unknown): boolean {
   const envObj = (env || {}) as Record<string, unknown>;
   const flag = String(envObj.LX_ENABLE ?? "").trim().toLowerCase();
@@ -92,7 +126,8 @@ export function isLxEnabled(env: unknown): boolean {
   if (String(envObj.LX_SOURCE ?? "").trim().toLowerCase() === "disabled") {
     return false;
   }
-  return true;
+  // 未知 LX_SOURCE 安全禁用：拼错的回滚开关不静默回退默认源
+  return resolveSourceKey(env) !== null;
 }
 
 function readNumberEnv(env: unknown, key: string, fallback: number): number {
@@ -147,16 +182,19 @@ export async function loadLxSource(
   // 运行时执行固定走构建期模块，KV 热覆盖不再参与执行（见 REPORT3 已知缺口）
   let singleton: LxShim;
   try {
-    singleton = await loadLxSourceModule(log);
+    singleton = await loadLxSourceModule(sourceKey, log);
   } catch {
     return null;
   }
 
-  if (!singleton.requestHandler) {
+  // 多源（ALLINONE 方案 5.3）：按 sourceKey 从共享垫片的登记表取本源的 handler/inited，
+  // 两个源脚本共存于同一实例，裸读 requestHandler/initedPayload 会取到对方源的登记
+  const registration = singleton.getSourceRegistration(sourceKey);
+  if (!registration) {
     log("[LX] 源脚本未注册 request handler");
     return null;
   }
-  if (!singleton.initedPayload || singleton.initedPayload.status !== true) {
+  if (!registration.initedPayload || registration.initedPayload.status !== true) {
     log("[LX] 源脚本未发出成功的 inited 信号");
     return null;
   }
@@ -168,7 +206,7 @@ export async function loadLxSource(
     log,
   });
 
-  const platforms = Object.keys(singleton.initedPayload.sources || {});
+  const platforms = Object.keys(registration.initedPayload.sources || {});
   log(
     `[LX] 源加载成功: ${sourceKey} ${entry.version}，平台: ${platforms.join(",")}, 单请求钳制 ${backendTimeoutMs}ms`
   );
@@ -740,7 +778,7 @@ export interface FetchLxUrlParams {
  */
 export async function fetchLxUrl(params: FetchLxUrlParams): Promise<string | null> {
   const log = params.log || (() => {});
-  const sourceKey = params.sourceKey || DEFAULT_LX_SOURCE;
+  const sourceKey = params.sourceKey || resolveSourceKey(params.env) || DEFAULT_LX_SOURCE;
 
   const startedAt = Date.now();
   const loadStartedAt = startedAt;
@@ -756,6 +794,9 @@ export async function fetchLxUrl(params: FetchLxUrlParams): Promise<string | nul
   const budgetMs = readNumberEnv(params.env, "LX_TOTAL_TIMEOUT_MS", TOTAL_TIMEOUT_MS);
 
   const shim = loadResult.shim;
+  // 本次取链归属本源：handleMusicUrlRequest 按 activeSourceKey 从登记表路由 handler
+  // （双源共存于同一垫片实例，不设置会取到上一次活动的源）
+  shim.activeSourceKey = sourceKey;
   shim.resetRequestStats();
   const handlerCall = shim
     .handleMusicUrlRequest(params.platform, params.musicInfo, params.quality, { budgetMs })

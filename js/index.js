@@ -627,6 +627,7 @@ const AUDIO_PROXY_HOST_PATTERNS = [
     /(^|\.)hdslb\.com$/i,
     /(^|\.)akamaized\.net$/i,
     /(^|\.)joox\.com$/i,
+    /(^|\.)music\.126\.net$/i,
 ];
 
 function shouldProxyAudio(hostname) {
